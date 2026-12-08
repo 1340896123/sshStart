@@ -1411,12 +1411,15 @@ export default function App() {
                     onChange={resizeAiPane}
                   />
                   <aside id="ai-pane-empty" className="ai-pane ai-empty-pane" aria-label="AI 助手">
-                    <div className="ai-header">
-                      <div className="pane-title"><Sparkles size={14} /><span>AI 助手</span></div>
+                    <header className="ai-header">
+                      <div className="pane-title">
+                        <span className="ai-header-mark"><Sparkles size={15} aria-hidden="true" /></span>
+                        <span>AI 助手</span>
+                      </div>
                       <button className="icon-button quiet" title="关闭助手" aria-label="关闭助手" onClick={() => setAiOpen(false)}><X size={14} /></button>
-                    </div>
+                    </header>
                     <div className="ai-empty-state">
-                      <Sparkles size={28} aria-hidden="true" />
+                      <div className="ai-mark"><Sparkles size={23} aria-hidden="true" /></div>
                       <h2>连接服务器后开始对话</h2>
                       <p>选择并打开一台服务器，助手会结合当前会话分析问题。</p>
                       <button className="secondary-button" onClick={() => { setSidebarView("servers"); setSidebarOpen(true); }}>选择服务器</button>
