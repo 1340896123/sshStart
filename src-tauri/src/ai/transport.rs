@@ -34,56 +34,43 @@ impl StdError for DetailedError {
 
 fn with_details(error: Error) -> Error {
     match error {
-        Error::Instance(cause) => Error::Instance(Box::new(DetailedError(cause))),
-        Error::Unbuilt(cause) => Error::Unbuilt(Box::new(DetailedError(cause))),
+        Error::Transient(cause) => Error::Transient(Box::new(DetailedError(cause))),
+        Error::Permanent(cause) => Error::Permanent(Box::new(DetailedError(cause))),
         other => other,
     }
 }
 
-async fn detailed_response<U: WasmCompatSend + 'static>(
-    pending: impl Future<Output = Result<Response<LazyBody<U>>>>,
-) -> Result<Response<LazyBody<U>>> {
+async fn detailed_response(
+    pending: impl Future<Output = Result<Response<LazyBody>>>,
+) -> Result<Response<LazyBody>> {
     let response = pending.await.map_err(with_details)?;
-    Ok(response.map(|body| {
-        Box::pin(async move { body.await.map_err(with_details) }) as LazyBody<U>
-    }))
+    Ok(response.map(|body| Box::pin(async move { body.await.map_err(with_details) }) as LazyBody))
 }
 
 impl HttpClientExt for DetailedHttpClient {
-    fn send<T, U>(
+    fn send(
         &self,
-        request: Request<T>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
+        request: Request<Bytes>,
+    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
         detailed_response(self.0.send(request))
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         request: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
+    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
         detailed_response(self.0.send_multipart(request))
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        request: Request<T>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
+        request: Request<Bytes>,
+    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend {
         let pending = self.0.send_streaming(request);
         async move {
             let response = pending.await.map_err(with_details)?;
-            Ok(response.map(|body| {
-                Box::pin(body.map(|chunk| chunk.map_err(with_details))) as BoxedStream
-            }))
+            Ok(response
+                .map(|body| Box::pin(body.map(|chunk| chunk.map_err(with_details))) as BoxedStream))
         }
     }
 }

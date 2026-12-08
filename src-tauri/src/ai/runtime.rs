@@ -513,16 +513,7 @@ impl AgentHook for RunHook {
         let Some(tool_name) = event.tool_name() else {
             return DispatchAction::proceed();
         };
-        let action = self.authorize_tool(event, tool_name).await;
-        // Denied dispatches do not receive an outcome callback in Rig 0.45.
-        if let DispatchAction::Deny(report) = &action {
-            self.finish_tool(
-                &event.id.to_string(),
-                tool_name,
-                &ToolResult::skipped(report.to_string()),
-            );
-        }
-        action
+        self.authorize_tool(event, tool_name).await
     }
 
     async fn on_outcome(&self, _context: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {

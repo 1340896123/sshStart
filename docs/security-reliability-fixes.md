@@ -31,7 +31,6 @@ npm run test:workspace
 npm run test:ai
 npm run test:sync
 npm run sync-server:test
-$env:RUSTUP_TOOLCHAIN = "1.97.1"
 $env:CARGO_INCREMENTAL = "0"
 $env:RUSTFLAGS = "-C lto=off -C embed-bitcode=no"
 cargo check --manifest-path src-tauri/Cargo.toml

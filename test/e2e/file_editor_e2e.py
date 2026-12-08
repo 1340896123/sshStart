@@ -1,6 +1,6 @@
 """Native WebView2 -> Tauri IPC -> Rust -> SSH/SFTP regression suite.
 
-Run npm run test:e2e:files. Requires Rust 1.97.1, tauri-driver, Edge WebDriver,
+Run npm run test:e2e:files. Requires Rust stable, tauri-driver, Edge WebDriver,
 and the Python packages listed in requirements.txt. No production server is used.
 """
 import argparse
@@ -503,7 +503,7 @@ def main():
             config["build"] = {"frontendDist": "../output/file-editor-e2e/dist"}
             config["app"]["windows"][0]["url"] = "test/e2e/file-editor.html"
             command.extend(["--features", "tauri/custom-protocol"])
-        env = {**os.environ, "RUSTUP_TOOLCHAIN": "1.97.1", "CARGO_INCREMENTAL": "0", "RUSTFLAGS": "-C lto=off -C embed-bitcode=no", "TAURI_CONFIG": json.dumps(config)}
+        env = {**os.environ, "CARGO_INCREMENTAL": "0", "RUSTFLAGS": "-C lto=off -C embed-bitcode=no", "TAURI_CONFIG": json.dumps(config)}
         subprocess.run(command, cwd=ROOT, env=env, check=True)
     driver_path = SeleniumManager().binary_paths(["--browser", "edge", "--avoid-browser-download"])["driver_path"]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0

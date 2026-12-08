@@ -32,8 +32,8 @@ The browser-only preview is available with `npm run dev`. It uses interactive de
 
 The independent product website lives in [`website/`](website/README.md). Run `npm run dev:website` for local development, `npm run build:website` to build it, and `npm run deploy:website` to publish it to the `fwd` SSH host. See the website README for dependency installation, release asset verification, and deployment details.
 
-The AI runtime uses [Rig 0.45](https://github.com/0xPlaygrounds/rig/releases/tag/v0.45.0).
-Rust 1.97.1 is required and selected by `rust-toolchain.toml`.
+The AI runtime uses [Rig 0.47.2](https://github.com/0xPlaygrounds/rig/releases/tag/v0.47.2).
+`rust-toolchain.toml` selects Rust stable. Run `rustup update stable` to update an existing installation.
 
 ```powershell
 npm run build

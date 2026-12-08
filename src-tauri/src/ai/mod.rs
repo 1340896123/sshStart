@@ -19,7 +19,7 @@ use self::{
 use super::{read_secret, ServerProfile};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rig::{
-    catalog::Sampling,
+    catalog::{ChatTools, Sampling},
     completion::{Effort, GenerationOptions, Reasoning, Usage},
     message::{AssistantContent, AssistantMessage, Message, ToolResult, UserContent},
     operation::Completion,
@@ -124,21 +124,17 @@ fn validate_tool_calling(
     let Some(spec) = model.spec() else {
         return Ok(());
     };
-    if spec.compat.chat_tools_need_reasoning_off {
-        if spec.reasoning.can_disable() == Some(false) {
-            return Err(format!(
-                "模型 {} 的 Chat Completions 仅支持不带工具的请求；使用 SSH 工具请将 API 模式切换为 Responses",
-                spec.id,
-            ));
-        }
-        if effort != AiReasoningEffort::None {
-            return Err(format!(
-                "模型 {} 在 Chat Completions 下调用工具需要将推理强度设为 none；如需推理与工具一起使用，请切换为 Responses",
-                spec.id,
-            ));
-        }
+    match spec.compat.chat_tools {
+        Some(ChatTools::Never) => Err(format!(
+            "模型 {} 的 Chat Completions 仅支持不带工具的请求；使用 SSH 工具请将 API 模式切换为 Responses",
+            spec.id,
+        )),
+        Some(ChatTools::ReasoningOff) if effort != AiReasoningEffort::None => Err(format!(
+            "模型 {} 在 Chat Completions 下调用工具需要将推理强度设为 none；如需推理与工具一起使用，请切换为 Responses",
+            spec.id,
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize)]

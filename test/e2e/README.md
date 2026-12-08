@@ -14,8 +14,8 @@ Windows 下使用真实 WebView2、Tauri IPC、Rust SSH 客户端和本地 Param
 ## 运行
 
 ```powershell
-rustup toolchain install 1.97.1 --profile minimal
-cargo +1.97.1 install tauri-driver --locked
+rustup update stable
+cargo +stable install tauri-driver --locked
 python -m pip install -r test/e2e/requirements.txt
 npm run test:e2e:files
 ```

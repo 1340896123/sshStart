@@ -597,16 +597,16 @@ async fn sol_chat_without_tools_sends_chat_fields_and_preserves_history() {
 #[test]
 fn chat_tool_compatibility_reports_actionable_configuration_errors() {
     let client = openai::OpenAIConfig::new("local-test").client();
+    for name in ["gpt-6.1-sol", "gpt-6.1-terra"] {
+        let model: DynModel<Completion> = client.chat(name).into();
+        for effort in [AiReasoningEffort::Auto, AiReasoningEffort::None] {
+            let error = validate_tool_calling(&model, AiApiMode::ChatCompletions, effort, true)
+                .unwrap_err();
+            assert!(error.contains("Responses"));
+            assert!(error.contains(name));
+        }
+    }
     let sol: DynModel<Completion> = client.chat("gpt-6.1-sol").into();
-    let error = validate_tool_calling(
-        &sol,
-        AiApiMode::ChatCompletions,
-        AiReasoningEffort::Auto,
-        true,
-    )
-    .unwrap_err();
-    assert!(error.contains("Responses"));
-    assert!(error.contains("gpt-6.1-sol"));
     assert!(validate_tool_calling(
         &sol,
         AiApiMode::ChatCompletions,
