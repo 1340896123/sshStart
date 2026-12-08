@@ -21,11 +21,14 @@ import {
   CircleStop,
   Copy,
   FileText,
+  FolderTree,
+  HardDrive,
   History,
   ImageIcon,
   MessageSquarePlus,
   Play,
   Plus,
+  ScrollText,
   ShieldAlert,
   ShieldCheck,
   Settings2,
@@ -110,7 +113,11 @@ type AiTimelineItem =
   | { kind: "reasoning"; reasoning: AiReasoning; index: number; sequence: number }
   | { kind: "tool"; toolCall: AiToolResult; index: number; sequence: number };
 
-const STARTERS = ["检查磁盘与内存使用", "查看最近的错误日志", "分析当前目录的部署结构"];
+const STARTERS = [
+  { label: "检查磁盘与内存使用", Icon: HardDrive },
+  { label: "查看最近的错误日志", Icon: ScrollText },
+  { label: "分析当前目录的部署结构", Icon: FolderTree },
+];
 const TOOL_LABELS: Record<string, string> = {
   exec_command: "命令执行",
 };
@@ -260,6 +267,7 @@ function ToolCallCard({ toolCall, onStop }: { toolCall: AiToolResult; onStop?: (
           {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
           <TerminalSquare size={12} />
           <span className="tool-call-name">{TOOL_LABELS[toolCall.tool] ?? toolCall.tool}</span>
+          {!expanded && toolCall.command && <code className="tool-call-preview" title={toolCall.command}>{toolCall.command}</code>}
           {toolCall.status === "started"
             ? <Play className="tool-call-status started" size={12} />
             : running
@@ -626,15 +634,22 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
   };
   const hasDraft = Boolean(input.trim() || attachments.length);
   const sendLabel = agent.running || agent.pendingMessages.length ? "加入队列" : "发送";
+  const isEmpty = session.aiMessages.length === 0;
 
   return (
     <aside id={`ai-pane-${session.id}`} className="ai-pane" hidden={hidden} aria-label="AI 助手">
-      <div className="ai-header">
+      <header className="ai-header">
         <div className="pane-title">
-          <Sparkles size={14} />
-          <span>AI 助手</span>
+          <span className="ai-header-mark"><Sparkles size={15} aria-hidden="true" /></span>
+          <div className="ai-header-copy">
+            <span>AI 助手</span>
+            <span className="ai-context" title={contextLabel}>
+              <span>{server.name}</span>
+              <ChevronRight size={10} aria-hidden="true" />
+              <code>{session.cwd}</code>
+            </span>
+          </div>
         </div>
-        <span className="header-spacer" />
         <button className="icon-button quiet" title="新建会话" aria-label="新建会话" onClick={startNewConversation}>
           <MessageSquarePlus size={14} />
         </button>
@@ -670,37 +685,27 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
         >
           <X size={14} />
         </button>
-      </div>
-      <div className="ai-context">
-        <span className="environment-dot" />
-        <span>{contextLabel}</span>
-      </div>
-      <AiRunStatus
-        message={statusMessage}
-        running={agent.running && agent.activeMessageId === statusMessage?.id}
-        stopping={agent.stopping}
-        resolvingApprovalId={agent.resolvingApprovalId}
-        hidden={hidden}
-      />
+      </header>
 
       <div
-        className="ai-messages"
+        className={`ai-messages ${isEmpty ? "empty" : ""}`}
         ref={messagesContainerRef}
         onScroll={({ currentTarget }) => {
           const distanceFromBottom = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight;
           shouldStickToBottomRef.current = distanceFromBottom <= 24;
         }}
       >
-        {session.aiMessages.length === 0 && (
+        {isEmpty && (
           <div className="ai-welcome">
-            <div className="ai-mark"><Sparkles size={24} /></div>
+            <div className="ai-mark"><Sparkles size={23} aria-hidden="true" /></div>
             <h3>有什么可以帮你？</h3>
-            <p>一起排查问题，或完成服务器上的任务。</p>
+            <p>询问当前服务器的状态，或描述要完成的任务。</p>
             <div className="starter-list">
-              {STARTERS.map((starter) => (
-                <button key={starter} onClick={() => void send(starter)}>
-                  <span>{starter}</span>
-                  <ChevronRight size={13} />
+              {STARTERS.map(({ label, Icon }) => (
+                <button key={label} type="button" onClick={() => send(label)}>
+                  <Icon size={15} aria-hidden="true" />
+                  <span>{label}</span>
+                  <ChevronRight size={13} aria-hidden="true" />
                 </button>
               ))}
             </div>
@@ -723,7 +728,7 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
                 {message.status !== "completed" && <span className={`message-status ${message.status}`}>
                   {ACTION_STATUS_LABELS[message.status]}
                 </span>}
-                {message.content.trim() && (
+                {message.role === "user" && message.content.trim() && (
                   <CopyAction className="message-copy-button" label="复制消息" text={message.content} />
                 )}
               </div>
@@ -866,12 +871,24 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
                   </div>
                 </div>
               )}
+              {message.role === "assistant" && message.content.trim() && (
+                <div className="message-actions">
+                  <CopyAction className="message-copy-button" label="复制消息" text={message.content} />
+                </div>
+              )}
             </article>
           );
         })}
       </div>
 
       <div className="ai-composer-wrap">
+        <AiRunStatus
+          message={statusMessage}
+          running={agent.running && agent.activeMessageId === statusMessage?.id}
+          stopping={agent.stopping}
+          resolvingApprovalId={agent.resolvingApprovalId}
+          hidden={hidden}
+        />
         {agent.pendingMessages.length > 0 && (
           <section className="ai-pending-queue" aria-label="待发送消息队列">
             <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">

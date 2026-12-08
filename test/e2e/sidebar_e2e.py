@@ -541,20 +541,31 @@ class SidebarTests(unittest.TestCase):
     def test_ai_composer_controls_fit_narrow_pane(self):
         self.open_session()
         separator = self.page.get_by_role("separator", name="调整 AI 助手宽度")
+        min_width = f'{separator.get_attribute("aria-valuemin")}px'
+        pane = self.page.locator(".workspace-session.active .ai-pane")
         for key in ["Home", "End"]:
             separator.press(key)
-            pane = self.page.locator(".workspace-session.active .ai-pane")
-            bounds = pane.bounding_box()
-            for control in [".composer-add-button", ".approval-policy-control", ".composer-model-trigger", ".send-button"]:
-                box = pane.locator(control).bounding_box()
-                self.assertGreaterEqual(box["x"], bounds["x"])
-                self.assertLessEqual(box["x"] + box["width"], bounds["x"] + bounds["width"])
+            if key == "Home":
+                expect(pane).to_have_css("width", min_width)
+            else:
+                expect(pane).not_to_have_css("width", min_width)
+            overflowing_controls = pane.evaluate("""pane => {
+                const bounds = pane.getBoundingClientRect();
+                const selectors = ['.composer-add-button', '.approval-policy-control', '.composer-model-trigger', '.send-button'];
+                return selectors.filter(selector => {
+                    const box = pane.querySelector(selector).getBoundingClientRect();
+                    return box.left < bounds.left || box.right > bounds.right;
+                });
+            }""")
+            self.assertEqual(overflowing_controls, [])
             pane.get_by_role("button", name="选择模型：").click()
             picker = pane.get_by_role("dialog", name="选择对话模型")
             expect(picker).to_be_visible()
-            box = picker.bounding_box()
-            self.assertGreaterEqual(box["x"], bounds["x"])
-            self.assertLessEqual(box["x"] + box["width"], bounds["x"] + bounds["width"])
+            self.assertTrue(picker.evaluate("""picker => {
+                const bounds = picker.closest('.ai-pane').getBoundingClientRect();
+                const box = picker.getBoundingClientRect();
+                return box.left >= bounds.left && box.right <= bounds.right;
+            }"""))
             pane.screenshot(path=str(OUTPUT / f"ai-composer-{key.lower()}.png"))
             self.page.keyboard.press("Escape")
 
@@ -904,6 +915,13 @@ class SidebarTests(unittest.TestCase):
         pane.screenshot(path=str(OUTPUT / "ai-run-status-executing.png"))
         self.page.evaluate("window.emitAi({ type: 'tool_finished', actionId: 'tool-1', tool: 'exec_command', command: 'systemctl status example-service', output: 'active (running)', exitCode: 0, status: 'completed', startedAt: Date.now() - 65000, completedAt: Date.now() })")
         expect(status).to_have_attribute("data-state", "thinking")
+        tool = pane.locator(".tool-call")
+        expect(tool.locator(".tool-call-preview")).to_have_text("systemctl status example-service")
+        tool.get_by_role("button", name="展开工具执行区域").click()
+        expect(tool.locator(".tool-call-body")).to_have_attribute("aria-hidden", "false")
+        expect(tool.get_by_text("active (running)", exact=True)).to_be_visible()
+        tool.get_by_role("button", name="折叠工具执行区域").click()
+        expect(tool.locator(".tool-call-preview")).to_be_visible()
         self.page.evaluate("window.emitAi({ type: 'text_delta', delta: '服务运行正常。' })")
         expect(status).to_have_attribute("data-state", "responding")
         self.finish_ai(pane)

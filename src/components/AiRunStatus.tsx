@@ -68,7 +68,7 @@ export function AiRunStatus(props: Props) {
   const activity = activityFor(props);
   const elapsed = message ? Math.max(0, (running ? now : message.completedAt ?? message.updatedAt) - message.createdAt) : 0;
   return (
-    <div className="ai-run-status" data-state={activity.phase} role="group" aria-label="助手运行状态">
+    <div className={`ai-run-status${activity.phase === "idle" ? " sr-only" : ""}`} data-state={activity.phase} role="group" aria-label="助手运行状态">
       <span className="sr-only ai-status" role="status" aria-live="polite" aria-atomic="true">{hidden ? "" : activity.announcement}</span>
       <span className="ai-run-status-icon" aria-hidden="true"><activity.Icon size={15} /></span>
       <div className="ai-run-status-copy">
