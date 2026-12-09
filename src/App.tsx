@@ -1446,6 +1446,7 @@ export default function App() {
                       <TerminalPane session={session} server={server} onUpdate={(patch) => updateSession(session.id, patch)} />
                       <SystemDock
                         server={server}
+                        fileNavigation={session.fileNavigation}
                         filePane={(
                           <FilePane
                             session={session}

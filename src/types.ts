@@ -36,6 +36,7 @@ export interface SessionState {
   terminalStarted: boolean;
   cwd: string;
   selectedFile?: string;
+  fileNavigation?: { path: string };
   approvalPolicy?: AiApprovalPolicy;
   aiMessages: AiMessage[];
 }

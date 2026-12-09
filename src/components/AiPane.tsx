@@ -45,7 +45,7 @@ import {
   type AiConversation,
 } from "../aiHistory";
 import { useAiAgent } from "../ai/useAiAgent";
-import { formatBytes, isTauri, uid } from "../lib";
+import { formatBytes, isTauri, joinRemotePath, uid } from "../lib";
 import type {
   AiActionStatus,
   AiApprovalPolicy,
@@ -338,6 +338,9 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
   const setInput = (value: SetStateAction<string>) => updateDraft("input", value);
   const setAttachments = (value: SetStateAction<DraftAiAttachment[]>) => updateDraft("attachments", value);
   const setPasteNotice = (value: SetStateAction<string | undefined>) => updateDraft("pasteNotice", value);
+  const openRemotePath = (path: string) => {
+    onUpdate({ fileNavigation: { path: path.startsWith("/") ? path : joinRemotePath(session.cwd, path) } });
+  };
   const activeConversationIdRef = useRef<string>();
   const conversationsRef = useRef(conversations);
   const messagesRef = useRef(session.aiMessages);
@@ -753,7 +756,7 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
                   return (
                     <div className="message-text-segment" key={item.segment.id}>
                       <Suspense fallback={<div className="message-copy plain-text">{item.segment.content}</div>}>
-                        <MarkdownMessage content={item.segment.content} />
+                        <MarkdownMessage content={item.segment.content} server={server} onOpenRemotePath={openRemotePath} />
                       </Suspense>
                     </div>
                   );
@@ -848,7 +851,7 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
               {message.role === "assistant"
                 ? !hasTextTimeline && (
                   <Suspense fallback={<div className="message-copy plain-text">{message.content}</div>}>
-                    <MarkdownMessage content={message.content} />
+                    <MarkdownMessage content={message.content} server={server} onOpenRemotePath={openRemotePath} />
                   </Suspense>
                 )
                 : <div className="message-copy plain-text">{message.content}</div>}

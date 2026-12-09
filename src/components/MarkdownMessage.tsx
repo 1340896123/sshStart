@@ -1,6 +1,7 @@
-import { Children, isValidElement, useEffect, useRef, useState, type ReactNode } from "react";
+import { Children, createContext, isValidElement, useContext, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { Check, Copy } from "lucide-react";
-import Markdown, { type Components } from "react-markdown";
+import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
 import SyntaxHighlighter from "react-syntax-highlighter/dist/esm/prism-light";
 import bash from "react-syntax-highlighter/dist/esm/languages/prism/bash";
 import css from "react-syntax-highlighter/dist/esm/languages/prism/css";
@@ -14,6 +15,9 @@ import tsx from "react-syntax-highlighter/dist/esm/languages/prism/tsx";
 import typescript from "react-syntax-highlighter/dist/esm/languages/prism/typescript";
 import yaml from "react-syntax-highlighter/dist/esm/languages/prism/yaml";
 import remarkGfm from "remark-gfm";
+import { parseMessageLink } from "../ai/messageLinks";
+import { isTauri } from "../lib";
+import type { ServerProfile } from "../types";
 
 SyntaxHighlighter.registerLanguage("bash", bash);
 SyntaxHighlighter.registerLanguage("css", css);
@@ -61,6 +65,45 @@ interface CodeElementProps {
   className?: string;
   children?: ReactNode;
 }
+
+interface MarkdownLinkContext {
+  server: ServerProfile;
+  onOpenRemotePath: (path: string) => void;
+}
+
+const LinkContext = createContext<MarkdownLinkContext | null>(null);
+
+const MarkdownLink: NonNullable<Components["a"]> = ({ href, children, title }) => {
+  const context = useContext(LinkContext);
+  const [error, setError] = useState("");
+  const target = href && context ? parseMessageLink(href, context.server) : undefined;
+
+  if (href?.startsWith("#")) return <a href={href} title={title}>{children}</a>;
+  if (!target || !context) return <span title={title}>{children}</span>;
+  if (target.kind === "remote") {
+    return (
+      <button type="button" className="markdown-path-link" title={title ?? target.path} onClick={() => context.onOpenRemotePath(target.path)}>
+        {children}
+      </button>
+    );
+  }
+
+  const openInBrowser = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!isTauri() || event.button > 1) return;
+    event.preventDefault();
+    setError("");
+    void openUrl(target.url).catch((reason) => setError(`无法打开链接：${String(reason)}`));
+  };
+
+  return (
+    <>
+      <a href={target.url} title={title} target="_blank" rel="noopener noreferrer" onClick={openInBrowser} onAuxClick={openInBrowser}>
+        {children}
+      </a>
+      {error && <span className="markdown-link-error" role="alert">{error}</span>}
+    </>
+  );
+};
 
 function CodeBlock({ code, language = "text" }: { code: string; language?: string }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
@@ -114,14 +157,7 @@ function CodeBlock({ code, language = "text" }: { code: string; language?: strin
 }
 
 const markdownComponents: Components = {
-  a({ href, children, title }) {
-    const isExternal = /^https?:\/\//i.test(href ?? "");
-    return (
-      <a href={href} title={title} target={isExternal ? "_blank" : undefined} rel={isExternal ? "noreferrer" : undefined}>
-        {children}
-      </a>
-    );
-  },
+  a: MarkdownLink,
   code({ className, children }) {
     return <code className={className}>{children}</code>;
   },
@@ -135,10 +171,18 @@ const markdownComponents: Components = {
   },
 };
 
-export function MarkdownMessage({ content }: { content: string }) {
+export function MarkdownMessage({ content, ...linkContext }: { content: string } & MarkdownLinkContext) {
   return (
     <div className="message-copy markdown-body prose prose-sm max-w-none">
-      <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents}>{content}</Markdown>
+      <LinkContext.Provider value={linkContext}>
+        <Markdown
+          remarkPlugins={[remarkGfm]}
+          components={markdownComponents}
+          urlTransform={(url, key, node) => key === "href" && node.tagName === "a" ? url : defaultUrlTransform(url)}
+        >
+          {content}
+        </Markdown>
+      </LinkContext.Provider>
     </div>
   );
 }

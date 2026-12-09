@@ -64,6 +64,14 @@ struct RemoteFile {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct RemotePathLocation {
+    directory: String,
+    files: Vec<RemoteFile>,
+    selected_file: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct LocalUploadFile {
     local_path: String,
     relative_path: String,
@@ -1954,6 +1962,36 @@ fn stop_terminal(manager: State<'_, TerminalManager>, session_id: String) -> Res
     Ok(())
 }
 
+fn read_directory(sftp: &Sftp, path: &Path) -> Result<Vec<RemoteFile>, String> {
+    let mut entries = sftp
+        .readdir(path)
+        .map_err(|error| format!("读取目录失败: {error}"))?
+        .into_iter()
+        .filter_map(|(entry_path, stat)| {
+            let name = entry_path.file_name()?.to_string_lossy().into_owned();
+            if name == "." || name == ".." {
+                return None;
+            }
+            let is_dir = stat.is_dir();
+            Some(RemoteFile {
+                path: entry_path.to_string_lossy().replace('\\', "/"),
+                name,
+                is_dir,
+                size: stat.size.unwrap_or(0),
+                permissions: mode_string(stat.perm, is_dir),
+                modified: stat.mtime,
+            })
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|left, right| {
+        right
+            .is_dir
+            .cmp(&left.is_dir)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+    });
+    Ok(entries)
+}
+
 #[tauri::command]
 async fn list_directory(server: ServerProfile, path: String) -> Result<Vec<RemoteFile>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1961,33 +1999,52 @@ async fn list_directory(server: ServerProfile, path: String) -> Result<Vec<Remot
         let sftp = session
             .sftp()
             .map_err(|error| format!("SFTP 初始化失败: {error}"))?;
-        let mut entries = sftp
-            .readdir(Path::new(&path))
-            .map_err(|error| format!("读取目录失败: {error}"))?
-            .into_iter()
-            .filter_map(|(entry_path, stat)| {
-                let name = entry_path.file_name()?.to_string_lossy().into_owned();
-                if name == "." || name == ".." {
-                    return None;
-                }
-                let is_dir = stat.perm.unwrap_or(0) & 0o170000 == 0o040000;
-                Some(RemoteFile {
-                    path: entry_path.to_string_lossy().replace('\\', "/"),
-                    name,
-                    is_dir,
-                    size: stat.size.unwrap_or(0),
-                    permissions: mode_string(stat.perm, is_dir),
-                    modified: stat.mtime,
-                })
+        read_directory(&sftp, Path::new(&path))
+    })
+    .await
+    .map_err(|error| format!("SFTP 任务失败: {error}"))?
+}
+
+#[tauri::command]
+async fn locate_remote_path(
+    server: ServerProfile,
+    path: String,
+) -> Result<RemotePathLocation, String> {
+    if !path.starts_with('/') {
+        return Err("远程路径必须是绝对路径".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let session = connect_ssh(&server)?;
+        let sftp = session
+            .sftp()
+            .map_err(|error| format!("SFTP 初始化失败: {error}"))?;
+        let target = sftp
+            .stat(Path::new(&path))
+            .map_err(|error| format!("读取远程路径 {path} 失败: {error}"))?;
+        let (directory, name) = if target.is_dir() {
+            (path.as_str(), None)
+        } else {
+            let (parent, name) = remote_parent_and_name(&path)?;
+            (parent, Some(name))
+        };
+        let directory = sftp
+            .realpath(Path::new(directory))
+            .map_err(|error| format!("解析远程目录 {directory} 失败: {error}"))?;
+        let files = read_directory(&sftp, &directory)?;
+        let selected_file = name
+            .map(|name| {
+                files
+                    .iter()
+                    .find(|file| file.name == name)
+                    .map(|file| file.path.clone())
+                    .ok_or_else(|| format!("目录中找不到文件 {path}"))
             })
-            .collect::<Vec<_>>();
-        entries.sort_by(|left, right| {
-            right
-                .is_dir
-                .cmp(&left.is_dir)
-                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-        });
-        Ok(entries)
+            .transpose()?;
+        Ok(RemotePathLocation {
+            directory: directory.to_string_lossy().replace('\\', "/"),
+            files,
+            selected_file,
+        })
     })
     .await
     .map_err(|error| format!("SFTP 任务失败: {error}"))?
@@ -3249,6 +3306,11 @@ pub fn run() {
     );
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .setup(|app| {
             let database =
                 storage::AppDatabase::initialize(app.handle()).map_err(std::io::Error::other)?;
@@ -3301,6 +3363,7 @@ pub fn run() {
             list_containers,
             control_container,
             list_directory,
+            locate_remote_path,
             collect_local_upload_manifest,
             upload_file,
             upload_ai_attachment,

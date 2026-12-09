@@ -3834,15 +3834,28 @@ body.is-resizing-rows .system-dock {
   font-weight: 590;
 }
 
-.markdown-body :where(a) {
+.markdown-body :where(a, .markdown-path-link) {
   color: var(--accent-strong);
   text-decoration: underline;
   text-decoration-color: var(--border-strong);
   text-underline-offset: 2px;
 }
 
-.markdown-body :where(a:hover) {
+.markdown-body :where(a:hover, .markdown-path-link:hover) {
   text-decoration-color: currentColor;
+}
+
+.markdown-path-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+
+.markdown-link-error {
+  display: block;
+  color: var(--danger);
 }
 
 .markdown-body :where(ul, ol) {

@@ -860,6 +860,71 @@ class SidebarTests(unittest.TestCase):
         expect(error).not_to_contain_text("秒后自动重试")
         self.assertEqual(self.page.evaluate("window.aiCalls.filter(c => c.command === 'run_ai_agent').length"), 2)
 
+    def test_ai_links_open_the_default_browser_or_current_session_files(self):
+        self.open_session()
+        self.mock_ai()
+        self.page.evaluate("""() => {
+            const invoke = window.__TAURI_INTERNALS__.invoke;
+            window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+                const result = invoke(command, args);
+                if (command === 'locate_remote_path') {
+                    const directory = '/tmp/release.d';
+                    const file = directory + '/升级 包#1';
+                    if (args.path.endsWith('/missing')) throw '远程路径不存在';
+                    return {
+                        directory,
+                        files: [{ name: '升级 包#1', path: file, isDir: false, size: 42, permissions: '-rw-------' }],
+                        selectedFile: args.path === file ? file : null,
+                    };
+                }
+                if (command === 'get_system_file_icons') return [];
+                if (command === 'plugin:opener|open_url' && args.url.startsWith('http:')) throw '系统无法打开网址';
+                return result;
+            };
+        }""")
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        markdown = (
+            "[金蝶管理中心](https://mc.example.test:8443/login?from=ssh#main)\n\n"
+            "[HTTP 页面](http://127.0.0.1:18080/)\n\n"
+            "[发布目录](/tmp/release.d)\n\n"
+            "[升级文件](file:///tmp/release.d/%E5%8D%87%E7%BA%A7%20%E5%8C%85%231)\n\n"
+            "[缺失文件](./missing)\n\n"
+            "[未知协议](javascript:alert%281%29)"
+        )
+        self.send_ai(pane, "查看升级目录")
+        self.page.evaluate("content => window.finishAi({ content })", markdown)
+        pane.get_by_role("link", name="金蝶管理中心").press("Enter")
+        self.assertEqual(len(self.context.pages), 1)
+        self.assertEqual(self.page.evaluate("""window.aiCalls.find(c => c.command === 'plugin:opener|open_url').args.url"""),
+                         "https://mc.example.test:8443/login?from=ssh#main")
+        pane.get_by_role("link", name="HTTP 页面").click()
+        expect(pane.get_by_role("alert")).to_contain_text("系统无法打开网址")
+        expect(pane.get_by_role("link", name="未知协议")).to_have_count(0)
+
+        dock = self.page.get_by_label("系统工具")
+        path = dock.get_by_label("远程路径")
+        expect(path).to_be_hidden()
+        pane.get_by_role("button", name="发布目录").click()
+        expect(path).to_have_value("/tmp/release.d")
+        expect(path).to_be_visible()
+        expect(dock.locator("tr.selected")).to_have_count(0)
+        dock.get_by_label("筛选文件").fill("其他文件")
+        pane.get_by_role("button", name="升级文件").click()
+        selected = dock.locator("tr.selected")
+        expect(selected).to_have_count(1)
+        expect(selected).to_contain_text("升级 包#1")
+
+        pane.get_by_role("button", name="缺失文件").click()
+        expect(dock.locator(".pane-error")).to_contain_text("远程路径不存在")
+        expect(path).to_have_value("/tmp/release.d")
+        requests = self.page.evaluate("""window.aiCalls.filter(c => c.command === 'locate_remote_path')
+            .map(c => [c.args.server.host, c.args.path])""")
+        self.assertEqual(requests, [
+            ["127.0.0.1", "/tmp/release.d"],
+            ["127.0.0.1", "/tmp/release.d/升级 包#1"],
+            ["127.0.0.1", "/tmp/release.d/./missing"],
+        ])
+
     def test_ai_approval_announces_pending_state_and_uses_readable_text(self):
         self.open_session()
         self.mock_ai()

@@ -61,6 +61,7 @@ type LocalUploadManifest = {
   skippedEntries: number;
 };
 type FileDropTarget = { path: string };
+type RemotePathLocation = { directory: string; files: RemoteFile[]; selectedFile?: string | null };
 
 const COMMON_TEXT_EXTENSIONS = new Set([
   "astro", "bash", "bat", "c", "cc", "cfg", "cjs", "cmake", "cmd", "conf", "cpp", "css", "csv",
@@ -92,6 +93,22 @@ const minimumColumnWidths: ColumnWidths = { name: 180, size: 82, modified: 138, 
 const defaultColumnWidths: ColumnWidths = { name: 340, size: 100, modified: 168, permissions: 126 };
 const systemFileIconCache = new Map<string, string>();
 const DROP_UPLOAD_CONCURRENCY = 3;
+
+async function readFileLocation(server: ServerProfile, path: string, reveal: boolean): Promise<RemotePathLocation> {
+  if (isTauri()) {
+    if (reveal) return invoke<RemotePathLocation>("locate_remote_path", { server, path });
+    return { directory: path, files: await invoke<RemoteFile[]>("list_directory", { server, path }) };
+  }
+
+  const name = path.split("/").pop();
+  const selectedFile = reveal && DEMO_FILES.some((file) => file.name === name && !file.isDir) ? path : undefined;
+  const directory = selectedFile ? parentPath(path) : path;
+  return {
+    directory,
+    selectedFile,
+    files: DEMO_FILES.map((file) => ({ ...file, path: joinRemotePath(directory, file.name) })),
+  };
+}
 
 function createFileListState(id: string, path: string): FileListState {
   return {
@@ -185,6 +202,7 @@ function SortGlyph({ active, direction }: { active: boolean; direction: SortDire
 
 export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   const paneRef = useRef<HTMLDivElement>(null);
+  const selectedRowRef = useRef<HTMLTableRowElement>(null);
   const loadGenerations = useRef(new Map<string, symbol>());
   const serverRef = useRef(server);
   serverRef.current = server;
@@ -219,26 +237,27 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     }));
   }, []);
 
-  const load = useCallback(async (path: string, listId = activeListIdRef.current) => {
+  const load = useCallback(async (path: string, listId = activeListIdRef.current, reveal = false) => {
     if (serverRef.current !== server) return;
     const generation = Symbol();
     loadGenerations.current.set(listId, generation);
     const isCurrent = () => serverRef.current === server && loadGenerations.current.get(listId) === generation;
-    const normalizedPath = path.trim() === "" ? "/" : path.trim().startsWith("/") ? path.trim() : `/${path.trim()}`;
-    patchFileList(listId, { loading: true, error: "", files: [], selected: undefined });
+    const inputPath = reveal ? path : path.trim();
+    const normalizedPath = inputPath.startsWith("/") ? inputPath : `/${inputPath}`;
+    patchFileList(listId, reveal ? { loading: true, error: "" } : { loading: true, error: "", files: [], selected: undefined });
     try {
-      const next = isTauri()
-        ? await invoke<RemoteFile[]>("list_directory", { server, path: normalizedPath })
-        : DEMO_FILES.map((file) => ({ ...file, path: joinRemotePath(normalizedPath, file.name) }));
+      const location = await readFileLocation(server, normalizedPath, reveal);
       if (!isCurrent()) return;
-      patchFileList(listId, {
-        files: next,
-        path: normalizedPath,
-        pathDraft: normalizedPath,
-        selected: undefined,
-      });
+      const selectedFile = location.selectedFile ?? undefined;
+      patchFileList(listId, (current) => ({
+        files: location.files,
+        path: location.directory,
+        pathDraft: location.directory,
+        selected: selectedFile,
+        filter: reveal ? "" : current.filter,
+      }));
       if (activeListIdRef.current === listId) {
-        onUpdate({ cwd: normalizedPath, selectedFile: undefined });
+        onUpdate({ cwd: location.directory, selectedFile });
       }
     } catch (reason) {
       if (isCurrent()) patchFileList(listId, { error: String(reason) });
@@ -259,6 +278,19 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     // Navigation calls load directly after the initial session load.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.id, server]);
+
+  useEffect(() => {
+    if (!session.fileNavigation) return;
+    setMenu(undefined);
+    setContentView("files");
+    void load(session.fileNavigation.path, activeListIdRef.current, true);
+    // Only a new link click should navigate the current file list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.fileNavigation]);
+
+  useEffect(() => {
+    if (contentView === "files") selectedRowRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeList.id, contentView, files, selected]);
 
   useEffect(() => {
     if (!isTauri() || files.length === 0) return;
@@ -840,6 +872,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
               {visibleFiles.map((file) => (
                 <tr
                   key={file.path}
+                  ref={selected === file.path ? selectedRowRef : undefined}
                   className={selected === file.path ? "selected" : ""}
                   onClick={() => selectFile(file)}
                   onDoubleClick={() => openFile(file)}
