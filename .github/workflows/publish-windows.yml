@@ -1,0 +1,117 @@
+name: Publish Windows release
+
+# Use "chore(release): publish vX.Y.Z" as the subject and release notes as the body.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  installers:
+    if: >-
+      startsWith(github.event.head_commit.message, 'chore(release): publish v')
+    runs-on: windows-2022
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.package.outputs.commit }}
+    steps:
+      - id: version
+        shell: bash
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          subject="${MESSAGE%%$'\n'*}"
+          tag="${subject#chore(release): publish }"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+          persist-credentials: false
+      - name: Verify the NSIS build for the tagged commit
+        id: package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          [[ "v$(node -p 'require("./src-tauri/tauri.conf.json").version')" == "$TAG" ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/windows-nsis.yml/runs?head_sha=$commit&event=push&status=success" \
+            --jq '.workflow_runs | map(select(.head_branch == "main")) | first | .id // empty')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          gh run download "$run" -n "sshStar-$TAG-windows-x64-nsis" -D installers
+          cd installers
+          exe="sshStar_${TAG#v}_x64-setup.exe"
+          [[ "$(sha256sum "$exe")" == "$(tr -d '\r\n' < SHA256SUMS.txt)" ]]
+          sha256sum "$exe"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Bundle the same application binary as MSI
+        shell: pwsh
+        run: |
+          $version = $env:TAG.Substring(1)
+          $target = "src-tauri/target/release"
+          $exe = "installers/sshStar_${version}_x64-setup.exe"
+          7z e -y $exe sshStar.exe "-o$target"
+          if ($LASTEXITCODE) { throw "Cannot extract sshStar.exe" }
+          Get-FileHash "$target/sshStar.exe"
+          npm run tauri bundle -- --bundles msi
+          if ($LASTEXITCODE -and (Test-Path "$env:LOCALAPPDATA/tauri/WixTools314/light.exe")) {
+            ./scripts/fix-wix-light.cmd
+            if ($LASTEXITCODE) { throw "Cannot configure WiX" }
+            npm run tauri bundle -- --bundles msi
+          }
+          if ($LASTEXITCODE) { throw "MSI packaging failed" }
+          $msi = "sshStar_${version}_x64_en-US.msi"
+          Copy-Item "$target/bundle/msi/$msi" installers/
+          $hash = (Get-FileHash "installers/$msi").Hash.ToLowerInvariant()
+          "$hash  $msi" | Add-Content installers/SHA256SUMS.txt -Encoding ascii
+          Get-Content installers/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: |
+            installers/*.exe
+            installers/*.msi
+            installers/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    needs: installers
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installers
+      - name: Publish and verify the stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.installers.outputs.tag }}
+          COMMIT: ${{ needs.installers.outputs.commit }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" == "$COMMIT" ]]
+          exe="sshStar_${TAG#v}_x64-setup.exe"
+          msi="sshStar_${TAG#v}_x64_en-US.msi"
+          sha256sum "$exe" "$msi" | diff - <(tr -d '\r' < SHA256SUMS.txt)
+          printf '%s\n' "$MESSAGE" | tail -n +3 > notes.md
+          test -s notes.md
+          gh release create "$TAG" --verify-tag --latest --title "sshStar $TAG" \
+            --notes-file notes.md "$exe" "$msi" SHA256SUMS.txt
+          gh release download "$TAG" --dir verified
+          cmp SHA256SUMS.txt verified/SHA256SUMS.txt
+          cd verified
+          sha256sum --check --strict SHA256SUMS.txt
