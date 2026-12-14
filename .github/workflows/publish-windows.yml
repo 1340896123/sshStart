@@ -35,22 +35,27 @@ jobs:
           persist-credentials: false
       - name: Verify the NSIS build for the tagged commit
         id: package
-        shell: bash
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          commit=$(git rev-parse HEAD)
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          [[ "v$(node -p 'require("./src-tauri/tauri.conf.json").version')" == "$TAG" ]]
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/windows-nsis.yml/runs?head_sha=$commit&event=push&status=success" \
-            --jq '.workflow_runs | map(select(.head_branch == "main")) | first | .id // empty')
-          [[ "$run" =~ ^[0-9]+$ ]]
-          gh run download "$run" -n "sshStar-$TAG-windows-x64-nsis" -D installers
-          cd installers
-          exe="sshStar_${TAG#v}_x64-setup.exe"
-          [[ "$(sha256sum "$exe")" == "$(tr -d '\r\n' < SHA256SUMS.txt)" ]]
-          sha256sum "$exe"
+          $commit = git rev-parse HEAD
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if ("v$version" -cne $env:TAG) { throw "Version does not match tag" }
+          $url = "repos/$env:GITHUB_REPOSITORY/actions/workflows/windows-nsis.yml/runs"
+          $runs = gh api "${url}?head_sha=$commit&event=push&status=success" | ConvertFrom-Json
+          $run = $runs.workflow_runs | Where-Object { $_.head_branch -eq 'main' -and $_.head_sha -eq $commit } | Select-Object -First 1
+          if (!$run) { throw "No successful NSIS build for $commit on main" }
+          Write-Host "Downloading NSIS build $($run.id) for $commit"
+          gh run download $run.id -n "sshStar-$env:TAG-windows-x64-nsis" -D installers
+          if ($LASTEXITCODE) { throw "Cannot download NSIS build" }
+          $exe = "sshStar_${version}_x64-setup.exe"
+          $sha = (Get-FileHash "installers/$exe").Hash.ToLowerInvariant()
+          Write-Host "$sha  $exe"
+          if ((Get-Content -Raw installers/SHA256SUMS.txt).Trim() -cne "$sha  $exe") {
+            throw "Unexpected NSIS checksum or filename"
+          }
       - uses: actions/setup-node@v4
         with:
           node-version: 24
