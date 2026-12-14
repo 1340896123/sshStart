@@ -643,3 +643,52 @@ test("cancelling a retry pauses its queue and settings are captured when submitt
   assert.equal(h.calls.filter(call => call.command === "run_ai_agent").at(-1).args.config.model, "original-model");
   await act(async () => { queued.resolve({ content: "完成", usage }); });
 });
+
+test("stream bursts render together and preserve timestamps, order and the final unpublished text", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = await setup(t, "request");
+  await h.emit({ type: "text_delta", delta: "首", timestamp: 1000 });
+  const first = h.latest();
+  for (let i = 1; i <= 50; i++) await h.emit({ type: "text_delta", delta: "字", timestamp: 1000 + i });
+  assert.equal(h.latest(), first);
+  await act(async () => { t.mock.timers.tick(40); });
+  assert.equal(h.latest().content, "首" + "字".repeat(50));
+  assert.equal(h.latest().firstTokenAt, 1000);
+  assert.equal(h.latest().lastTokenAt, 1050);
+  await h.emit({ type: "text_delta", delta: "尾" });
+  await h.emit({ type: "reasoning_delta", delta: "分析" });
+  await h.emit({ type: "reasoning_delta", delta: "完成" });
+  await h.emit(approval);
+  assert.equal(h.latest().textSegments[0].content, "首" + "字".repeat(50) + "尾");
+  assert.equal(h.latest().reasonings[0].content, "分析完成");
+  assert.equal(h.latest().approvalState, "pending");
+  await h.emit(started);
+  await h.emit({ type: "text_delta", delta: "后" });
+  await h.emit({ type: "text_delta", delta: "续" });
+  await h.finish({ content: "首" + "字".repeat(50) + "尾后续", usage });
+  const completed = h.latest();
+  assert.equal(completed.textSegments[1].content, "后续");
+  assert.ok(completed.textSegments[0].sequence < completed.reasonings[0].sequence);
+  assert.ok(completed.reasonings[0].sequence < completed.toolCalls[0].sequence);
+  assert.ok(completed.toolCalls[0].sequence < completed.textSegments[1].sequence);
+  await act(async () => { t.mock.timers.tick(100); });
+  assert.equal(h.latest(), completed);
+});
+
+test("stopping or failing before the next render preserves every streamed chunk", async (t) => {
+  for (const stop of [true, false]) {
+    await t.test(stop ? "stop" : "failure", async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+      const h = await setup(t, "request");
+      await h.emit({ type: "text_delta", delta: "收到" });
+      await h.emit({ type: "text_delta", delta: "的内容" });
+      await act(async () => {
+        if (stop) await h.agent().cancel();
+        else h.run.reject("网络断开");
+      });
+      await act(async () => { t.mock.timers.tick(100); });
+      assert.equal(h.latest().content, "收到的内容");
+      assert.equal(h.latest().status, stop ? "cancelled" : "error");
+    });
+  }
+});

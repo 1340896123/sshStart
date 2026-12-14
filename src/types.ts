@@ -38,7 +38,6 @@ export interface SessionState {
   selectedFile?: string;
   fileNavigation?: { path: string };
   approvalPolicy?: AiApprovalPolicy;
-  aiMessages: AiMessage[];
 }
 
 export interface RemoteFile {

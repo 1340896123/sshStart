@@ -552,7 +552,6 @@ export default function App() {
       connected: false,
       terminalStarted: false,
       cwd: "/",
-      aiMessages: [],
     };
     setSessions((current) => [...current, session]);
     setActiveSessionId(session.id);
@@ -1469,7 +1468,7 @@ export default function App() {
                         setAiConfig((current) => changeAiModelSettings(current, patch));
                         markSyncChange({ aiConfig: true });
                       }}
-                      hidden={!aiOpen}
+                      hidden={!aiExpanded || session.id !== activeSessionId}
                       onUpdate={(patch) => updateSession(session.id, patch)}
                       onOpenSettings={() => setSettingsOpen(true)}
                       onClose={() => setAiOpen(false)}

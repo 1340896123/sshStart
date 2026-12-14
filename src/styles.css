@@ -3521,13 +3521,33 @@ body.is-resizing-rows .system-dock {
   grid-template-columns: minmax(0, var(--ai-content-width));
   align-content: start;
   justify-content: center;
-  row-gap: 22px;
   overflow-y: auto;
-  padding: 22px var(--ai-gutter) 24px;
+  overflow-anchor: none;
+  padding-inline: var(--ai-gutter);
   scrollbar-width: thin;
 }
 
-.ai-messages.empty { align-content: stretch; }
+.ai-messages.empty { align-content: stretch; padding-block: 22px 24px; }
+
+/* Virtual measurements must apply in the same frame, even when the global
+   reduced-motion rule sets a short duration on every element. */
+.ai-message-list,
+.ai-message-row { transition-property: none; }
+
+.ai-message-list { position: relative; min-width: 0; }
+
+.ai-message-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+}
+
+.ai-message-row:not([data-index="0"], .continuation) { padding-top: 22px; }
+.ai-message-row.continuation .message-text-segment:first-child { margin-top: 9px; }
+.ai-message-row:has(.ai-message.user) { z-index: 1; }
 
 .ai-welcome {
   display: flex;
@@ -4626,6 +4646,10 @@ body.is-resizing-rows .system-dock {
 .ai-composer textarea {
   width: 100%;
   min-height: 60px;
+  max-height: 200px;
+  overflow-y: auto;
+  field-sizing: content;
+  transition-property: none;
   display: block;
   resize: none;
   padding: 12px 12px 6px;

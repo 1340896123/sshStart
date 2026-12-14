@@ -907,6 +907,98 @@ class SidebarTests(unittest.TestCase):
         expect(error).not_to_contain_text("秒后自动重试")
         self.assertEqual(self.page.evaluate("window.aiCalls.filter(c => c.command === 'run_ai_agent').length"), 2)
 
+    def test_ai_long_turn_keeps_history_and_only_renders_nearby_steps(self):
+        self.open_session()
+        self.mock_ai()
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        messages = pane.locator(".ai-messages")
+        self.send_ai(pane, "检查日志")
+        self.page.evaluate(r"""() => {
+            window.emitAi({type: 'run_started'});
+            window.report = '';
+            for (let i = 0; i < 100; i++) {
+                const delta = '检查 **目录 ' + i + '**\n\n';
+                window.report += delta;
+                window.emitAi({type: 'text_delta', delta});
+                const call = { actionId: 't' + i, command: 'ls /var/log/' + i,
+                    startedAt: Date.now(), tool: 'exec_command' };
+                window.emitAi({...call, type: 'tool_started', arguments: {}});
+                window.emitAi({...call, type: 'tool_finished', completedAt: Date.now(),
+                    status: 'completed', exitCode: 0, output: '日志'.repeat(4096) + '结束' + i});
+            }
+        }""")
+        last = messages.get_by_text("ls /var/log/99", exact=True)
+        expect(last).to_be_in_viewport()
+        self.assertLess(messages.locator(".tool-call").count(), 30)
+        expect(messages.locator(".tool-call pre")).to_have_count(0)
+        messages.evaluate("e => e.scrollTop = 0")
+        expect(messages.get_by_text("目录 0", exact=True)).to_be_in_viewport()
+        first = messages.locator(".tool-call").first
+        first.get_by_role("button", name="展开工具执行区域").click()
+        expect(first.locator("pre")).to_have_text("日志" * 4096 + "结束0")
+        self.page.evaluate("""() => {
+            window.emitAi({type: 'text_delta', delta: '检查'});
+            window.emitAi({type: 'text_delta', delta: '完成'});
+            window.finishAi({content: window.report + '检查完成'});
+        }""")
+        expect(pane.locator(".ai-run-status")).to_have_attribute("data-state", "completed")
+        expect(messages.get_by_text("目录 0", exact=True)).to_be_in_viewport()
+        messages.evaluate("e => e.scrollTop = e.scrollHeight")
+        expect(messages.get_by_text("检查完成", exact=True)).to_be_in_viewport()
+        expect(messages.locator(".tool-call pre")).to_have_count(0)
+        messages.get_by_role("button", name="复制消息", exact=True).last.click()
+        self.assertTrue(self.page.evaluate("async () => await navigator.clipboard.readText() === window.report + '检查完成'"))
+        messages.evaluate("e => e.scrollTop = 0")
+        expect(first.locator("pre")).to_have_text("日志" * 4096 + "结束0")
+        first.get_by_role("button", name="折叠工具执行区域").click()
+        expect(messages.locator(".tool-call pre")).to_have_count(0)
+        self.send_ai(pane, "继续查看")
+        expect(messages.get_by_text("继续查看", exact=True)).to_be_in_viewport()
+        self.assertTrue(self.page.evaluate("window.aiRun.messages[1].content === window.report + '检查完成'"))
+        self.finish_ai(pane)
+        pane.get_by_role("button", name="新建会话").click()
+        pane.get_by_role("button", name="历史会话").click()
+        pane.locator(".ai-history-select").first.click()
+        expect(messages.get_by_text("继续查看", exact=True)).to_be_in_viewport()
+        self.assertLess(messages.locator(".tool-call").count(), 30)
+
+    def test_ai_stream_follows_the_bottom_when_the_composer_grows(self):
+        self.open_session()
+        self.mock_ai()
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        messages = pane.locator(".ai-messages")
+        self.send_ai(pane, "分析目录")
+        self.page.evaluate(r"""window.emitAi({type: 'text_delta', delta: '第一批内容\n\n'.repeat(40) + '**第一批结束**'})""")
+        expect(messages.get_by_text("第一批结束", exact=True)).to_be_in_viewport()
+        draft = pane.get_by_role("textbox", name="给 AI 助手发送消息")
+        draft.fill("正在输入下一条消息\n" * 6)
+        draft.press_sequentially("new message")
+        self.page.evaluate(r"""window.emitAi({type: 'text_delta', delta: '\n\n第二批内容\n\n'.repeat(20) + '**第二批结束**'})""")
+        expect(messages.get_by_text("第二批结束", exact=True)).to_be_in_viewport()
+        messages.evaluate("e => e.scrollTop = 0")
+        expect(messages.get_by_text("分析目录", exact=True)).to_be_in_viewport()
+        draft.fill("")
+        self.finish_ai(pane)
+        expect(messages.get_by_text("分析目录", exact=True)).to_be_in_viewport()
+
+    def test_ai_long_code_stream_finishes_as_copyable_markdown(self):
+        self.open_session()
+        self.mock_ai()
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        self.send_ai(pane, "查看脚本")
+        self.page.evaluate(r"""() => {
+            window.script = 'echo "检查日志"\n'.repeat(2000);
+            window.response = '脚本如下\n\n```bash\n' + window.script + '```\n\n**完成**';
+            window.emitAi({type: 'text_delta', delta: window.response});
+        }""")
+        expect(pane.locator(".assistant .plain-text")).to_contain_text("**完成**")
+        self.page.evaluate("window.finishAi({content: window.response})")
+        expect(pane.locator(".markdown-body strong")).to_have_text("完成")
+        expect(pane.locator(".markdown-body strong")).to_be_in_viewport()
+        expect(pane.locator(".markdown-code .token")).to_have_count(0)
+        pane.get_by_role("button", name="复制代码").click()
+        self.assertTrue(self.page.evaluate("async () => await navigator.clipboard.readText() === window.script.trimEnd()"))
+
     def test_ai_links_open_the_default_browser_or_current_session_files(self):
         self.open_session()
         self.mock_ai()
@@ -1166,6 +1258,8 @@ class SidebarTests(unittest.TestCase):
         separator = self.page.get_by_role("separator", name="调整 AI 助手宽度")
         workspace = self.page.locator(".workspace")
         pane = workspace.locator(".workspace-session.active .ai-pane")
+        # Read the settled layout after the viewport crosses a CSS breakpoint.
+        self.page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
         max_width = workspace.bounding_box()["width"] - separator.bounding_box()["width"]
         expect(separator).to_have_attribute("aria-valuemax", f"{max_width:g}")
 

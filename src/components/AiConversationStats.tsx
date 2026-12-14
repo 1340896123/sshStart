@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type MouseEvent } from "react";
+import { memo, useEffect, useId, useRef, useState, type MouseEvent } from "react";
 import { CircleGauge, Database } from "lucide-react";
 import { conversationStatistics } from "../ai/statistics";
 import type { AiMessage, AiTokenUsage } from "../types";
@@ -25,7 +25,7 @@ const duration = (milliseconds?: number) => {
   return `${hours ? `${hours}小时` : ""}${minutes}分${seconds % 60}秒`;
 };
 
-export function AiConversationStats({ messages, contextWindow, running, hidden }: Props) {
+export const AiConversationStats = memo(function AiConversationStats({ messages, contextWindow, running, hidden }: Props) {
   const [detail, setDetail] = useState<Detail>();
   const [now, setNow] = useState(Date.now);
   const controlRef = useRef<HTMLDivElement>(null);
@@ -153,4 +153,4 @@ export function AiConversationStats({ messages, contextWindow, running, hidden }
       </section>}
     </div>
   );
-}
+});

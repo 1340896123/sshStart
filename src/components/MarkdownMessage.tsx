@@ -1,4 +1,4 @@
-import { Children, createContext, isValidElement, useContext, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Children, createContext, isValidElement, memo, useContext, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Check, Copy } from "lucide-react";
 import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
@@ -105,7 +105,9 @@ const MarkdownLink: NonNullable<Components["a"]> = ({ href, children, title }) =
   );
 };
 
-function CodeBlock({ code, language = "text" }: { code: string; language?: string }) {
+const MAX_HIGHLIGHT_CHARS = 16_384;
+
+const CodeBlock = memo(function CodeBlock({ code, language = "text" }: { code: string; language?: string }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
   const resetTimer = useRef<number | null>(null);
   const normalizedLanguage = LANGUAGE_ALIASES[language.toLowerCase()] ?? language.toLowerCase();
@@ -143,18 +145,16 @@ function CodeBlock({ code, language = "text" }: { code: string; language?: strin
           {copyState === "copied" ? <Check size={13} /> : <Copy size={13} />}
         </button>
       </div>
-      <SyntaxHighlighter
-        language={highlightLanguage}
-        useInlineStyles={false}
-        wrapLongLines={false}
-        PreTag="pre"
-        CodeTag="code"
-      >
-        {code}
-      </SyntaxHighlighter>
+      {highlightLanguage && code.length <= MAX_HIGHLIGHT_CHARS ? (
+        <SyntaxHighlighter language={highlightLanguage} useInlineStyles={false} wrapLongLines={false}>
+          {code}
+        </SyntaxHighlighter>
+      ) : (
+        <pre><code>{code}</code></pre>
+      )}
     </div>
   );
-}
+});
 
 const markdownComponents: Components = {
   a: MarkdownLink,

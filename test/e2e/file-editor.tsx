@@ -12,7 +12,7 @@ function Harness({ initialServers }: { initialServers: ServerProfile[] }) {
   const [active, setActive] = useState(0);
   const [sessions, setSessions] = useState<SessionState[]>(() => initialServers.map((server, index) => ({
     id: `e2e-session-${index}`, serverId: server.id, title: server.name,
-    connected: true, terminalStarted: false, cwd: "/", aiMessages: [],
+    connected: true, terminalStarted: false, cwd: "/",
   })));
   return <main style={{ height: "100vh", display: "flex", flexDirection: "column" }}>
     <nav style={{ display: "flex", gap: 12, padding: 12 }}>

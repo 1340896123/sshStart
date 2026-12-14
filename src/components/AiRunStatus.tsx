@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { AlertCircle, BrainCircuit, Check, CircleStop, Clock3, LoaderCircle, MessageSquare, ShieldAlert, TerminalSquare } from "lucide-react";
 import type { AiMessage } from "../types";
 
@@ -35,11 +35,13 @@ function activityFor({ message, running, stopping, resolvingApprovalId }: Props)
     };
   }
   const tools = message.toolCalls ?? [];
-  const activeTool = [...tools].reverse().find((tool) => isActive(tool.status));
+  const activeTool = tools.reduceRight<(typeof tools)[number] | undefined>(
+    (active, tool) => active ?? (isActive(tool.status) ? tool : undefined), undefined,
+  );
   if (activeTool) return { phase: "executing", label: "执行中", detail: activeTool.command, Icon: TerminalSquare, announcement: `助手正在执行任务：${activeTool.command}` };
-  const lastToolSequence = Math.max(-1, ...tools.map((tool) => tool.sequence));
-  const textSequence = Math.max(-1, ...(message.textSegments ?? []).map((segment) => segment.sequence));
-  const reasoningSequence = Math.max(-1, ...(message.reasonings ?? []).map((reasoning) => reasoning.sequence));
+  const lastToolSequence = tools.reduce((max, tool) => Math.max(max, tool.sequence), -1);
+  const textSequence = message.textSegments?.reduce((max, segment) => Math.max(max, segment.sequence), -1) ?? -1;
+  const reasoningSequence = message.reasonings?.reduce((max, reasoning) => Math.max(max, reasoning.sequence), -1) ?? -1;
   if (textSequence > Math.max(lastToolSequence, reasoningSequence)) {
     return { phase: "responding", label: "回复中", detail: "正在生成回复", Icon: MessageSquare, announcement: "助手正在生成回复。" };
   }
@@ -55,7 +57,7 @@ const formatElapsed = (milliseconds: number) => {
   return `${String(minutes).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
 };
 
-export function AiRunStatus(props: Props) {
+export const AiRunStatus = memo(function AiRunStatus(props: Props) {
   const { message, running, hidden } = props;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -81,4 +83,4 @@ export function AiRunStatus(props: Props) {
       </span>}
     </div>
   );
-}
+});

@@ -10,7 +10,6 @@ import type {
   AiConfig,
   AiImageAttachment,
   AiMessage,
-  AiReasoning,
   AiRunResult,
   AiTextSegment,
   AiTokenUsage,
@@ -42,13 +41,18 @@ export interface PendingAiMessage extends StartAiAgentInput {
   editing?: boolean;
 }
 
+type StreamDelta = Extract<AiAgentEvent, { type: "text_delta" | "reasoning_delta" }>;
+
 interface ActiveRun {
   runId: string;
   messageId: string;
   cancelRequested: boolean;
   runtimeStarted?: boolean;
-  activeReasoningId?: string;
-  activeTextSegmentId?: string;
+  activeSegment?: { type: StreamDelta["type"]; id: string };
+  pendingDelta?: {
+    event: StreamDelta;
+    timer: ReturnType<typeof setTimeout>;
+  };
   unlisten?: UnlistenFn;
 }
 
@@ -58,6 +62,7 @@ interface PendingRetry {
   interval: ReturnType<typeof setInterval>;
 }
 
+const STREAM_UPDATE_MS = 40;
 const RETRY_DELAY_MS = 5_000;
 const RETRY_CONTINUATION = "上一轮 Agent 已经执行了部分操作但在中途失败。请从已保存的工具调用和结果处继续完成原始任务，不要重复已经成功完成的操作。";
 
@@ -93,30 +98,13 @@ const mergeToolCall = (toolCalls: AiToolResult[] = [], next: AiToolResult) => {
   } : toolCall);
 };
 
-const appendReasoning = (
-  reasonings: AiReasoning[] = [],
-  reasoningId: string,
-  delta: string,
-  sequence: number,
-) => {
-  const index = reasonings.findIndex((reasoning) => reasoning.id === reasoningId);
-  if (index < 0) return [...reasonings, { id: reasoningId, content: delta, sequence }];
-  return reasonings.map((reasoning, reasoningIndex) => reasoningIndex === index
-    ? { ...reasoning, content: `${reasoning.content}${delta}` }
-    : reasoning);
-};
-
-const appendTextSegment = (
-  segments: AiTextSegment[] = [],
-  segmentId: string,
-  delta: string,
-  sequence: number,
-) => {
-  const index = segments.findIndex((segment) => segment.id === segmentId);
-  if (index < 0) return [...segments, { id: segmentId, content: delta, sequence }];
-  return segments.map((segment, segmentIndex) => segmentIndex === index
-    ? { ...segment, content: `${segment.content}${delta}` }
-    : segment);
+// Both text and reasoning streams append only to the current segment.
+const appendSegment = (segments: AiTextSegment[] = [], id: string, { delta, sequence }: StreamDelta) => {
+  const last = segments[segments.length - 1];
+  if (last?.id !== id) return [...segments, { id, content: delta, sequence }];
+  const next = segments.slice();
+  next[next.length - 1] = { ...last, content: last.content + delta };
+  return next;
 };
 
 const usageFromEvent = (event: Extract<AiAgentEvent, { type: "usage" }>): AiTokenUsage => ({
@@ -221,11 +209,7 @@ export function useAiAgent({
     setRetry({ messageId, seconds: RETRY_DELAY_MS / 1_000 });
   };
 
-  const commit = (
-    updater: (messages: AiMessage[]) => AiMessage[],
-    persist = false,
-  ) => {
-    const next = updater(messagesRef.current);
+  const commit = (next: AiMessage[], persist = false) => {
     messagesRef.current = next;
     pendingLocalMessagesRef.current = next;
     onMessagesChangeRef.current(next, persist);
@@ -236,10 +220,15 @@ export function useAiAgent({
     updater: (message: AiMessage) => AiMessage,
     persist = false,
   ) => {
-    commit(
-      (current) => current.map((message) => message.id === messageId ? updater(message) : message),
-      persist,
-    );
+    const current = messagesRef.current;
+    const last = current.length - 1;
+    const index = current[last]?.id === messageId ? last : current.findIndex((message) => message.id === messageId);
+    if (index < 0) return;
+    const updated = updater(current[index]);
+    if (updated === current[index]) return;
+    const next = current.slice();
+    next[index] = updated;
+    commit(next, persist);
   };
 
   const commitApprovalDecision = async (
@@ -366,11 +355,67 @@ export function useAiAgent({
     });
   };
 
+  const applyDelta = (run: ActiveRun, event: StreamDelta) => {
+    const isText = event.type === "text_delta";
+    const segmentId = run.activeSegment?.type === event.type
+      ? run.activeSegment.id
+      : `${isText ? "text" : "reasoning"}-${event.runId}-${event.sequence}`;
+    run.activeSegment = { id: segmentId, type: event.type };
+    updateAssistant(run.messageId, (message) => {
+      const changes: Partial<AiMessage> = isText ? {
+        content: message.content + event.delta,
+        textSegments: appendSegment(message.textSegments, segmentId, event),
+        messageType: message.toolCalls?.length ? "tool" : "text",
+      } : {
+        reasonings: appendSegment(message.reasonings, segmentId, event),
+      };
+      return {
+        ...message,
+        ...changes,
+        firstTokenAt: message.firstTokenAt ?? (event.delta && !message.toolCalls?.length && !message.approval ? event.timestamp : undefined),
+        lastTokenAt: event.delta ? event.timestamp : message.lastTokenAt,
+        status: "running",
+        updatedAt: event.timestamp,
+      };
+    });
+  };
+
+  const flushDelta = (run: ActiveRun) => {
+    const pending = run.pendingDelta;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    run.pendingDelta = undefined;
+    if (activeRunRef.current === run) applyDelta(run, pending.event);
+  };
+
+  // Publish the first token immediately. Only combine consecutive chunks of
+  // the same segment, so tool/approval boundaries and first-token timing survive.
+  const queueDelta = (run: ActiveRun, event: StreamDelta) => {
+    const pending = run.pendingDelta;
+    if (pending && pending.event.type === event.type && event.delta) {
+      pending.event.delta += event.delta;
+      pending.event.timestamp = event.timestamp;
+      return;
+    }
+    flushDelta(run);
+    const continuing = run.activeSegment?.type === event.type;
+    if (!continuing || !event.delta || messagesRef.current[messagesRef.current.length - 1]?.lastTokenAt === undefined) {
+      applyDelta(run, event);
+      return;
+    }
+    run.pendingDelta = { event: { ...event }, timer: setTimeout(() => flushDelta(run), STREAM_UPDATE_MS) };
+  };
+
   const applyEvent = (event: AiAgentEvent) => {
     const activeRun = activeRunRef.current;
     if (!activeRun || activeRun.runId !== event.runId) return;
     const messageId = activeRun.messageId;
 
+    if (event.type === "text_delta" || event.type === "reasoning_delta") {
+      queueDelta(activeRun, event);
+      return;
+    }
+    flushDelta(activeRun);
     switch (event.type) {
       case "run_started":
         activeRun.runtimeStarted = true;
@@ -385,43 +430,8 @@ export function useAiAgent({
           updatedAt: event.timestamp,
         }));
         break;
-      case "text_delta":
-        activeRun.activeReasoningId = undefined;
-        activeRun.activeTextSegmentId ??= `text-${event.runId}-${event.sequence}`;
-        updateAssistant(messageId, (message) => ({
-          ...message,
-          content: `${message.content}${event.delta}`,
-          firstTokenAt: message.firstTokenAt ?? (event.delta && !message.toolCalls?.length && !message.approval ? event.timestamp : undefined),
-          lastTokenAt: event.delta ? event.timestamp : message.lastTokenAt,
-          textSegments: appendTextSegment(
-            message.textSegments,
-            activeRun.activeTextSegmentId!,
-            event.delta,
-            event.sequence,
-          ),
-          messageType: message.toolCalls?.length ? "tool" : "text",
-          status: "running",
-          updatedAt: event.timestamp,
-        }));
-        break;
-      case "reasoning_delta": {
-        activeRun.activeTextSegmentId = undefined;
-        const reasoningId = activeRun.activeReasoningId
-          ?? `reasoning-${event.runId}-${event.sequence}`;
-        activeRun.activeReasoningId = reasoningId;
-        updateAssistant(messageId, (message) => ({
-          ...message,
-          reasonings: appendReasoning(message.reasonings, reasoningId, event.delta, event.sequence),
-          firstTokenAt: message.firstTokenAt ?? (event.delta && !message.toolCalls?.length && !message.approval ? event.timestamp : undefined),
-          lastTokenAt: event.delta ? event.timestamp : message.lastTokenAt,
-          status: "running",
-          updatedAt: event.timestamp,
-        }));
-        break;
-      }
       case "tool_started":
-        activeRun.activeReasoningId = undefined;
-        activeRun.activeTextSegmentId = undefined;
+        activeRun.activeSegment = undefined;
         updateAssistant(messageId, (message) => ({
           ...message,
           approvalState: message.approval?.actionId === event.actionId ? "approved" : message.approvalState,
@@ -445,8 +455,7 @@ export function useAiAgent({
         }));
         break;
       case "approval_required": {
-        activeRun.activeReasoningId = undefined;
-        activeRun.activeTextSegmentId = undefined;
+        activeRun.activeSegment = undefined;
         const approval: AiApproval = {
           id: event.approvalId,
           actionId: event.actionId,
@@ -470,8 +479,7 @@ export function useAiAgent({
         break;
       }
       case "tool_finished":
-        activeRun.activeReasoningId = undefined;
-        activeRun.activeTextSegmentId = undefined;
+        activeRun.activeSegment = undefined;
         updateAssistant(messageId, (message) => ({
           ...message,
           messageType: "tool",
@@ -570,7 +578,7 @@ export function useAiAgent({
       ? messagesRef.current.map((message) => message.id === retryMessageId ? assistantMessage : message)
       : [...messagesRef.current, userMessage, assistantMessage];
     activeRunRef.current = { runId, messageId: assistantMessage.id, cancelRequested: false };
-    commit(() => pendingMessages, true);
+    commit(pendingMessages, true);
     setRunning(true);
     setStopping(false);
 
@@ -628,6 +636,7 @@ export function useAiAgent({
         approvalPolicy: approvalPolicyRef.current,
       });
       if (activeRunRef.current?.runId !== runId) return;
+      flushDelta(activeRunRef.current);
       if (activeRunRef.current.cancelRequested) return;
       const completedAt = Date.now();
       updateAssistant(assistantMessage.id, (message) => {
@@ -658,6 +667,7 @@ export function useAiAgent({
       }, true);
     } catch (reason) {
       if (activeRunRef.current?.runId !== runId) return;
+      flushDelta(activeRunRef.current);
       const error = errorDetails(reason);
       if (activeRunRef.current.cancelRequested || error.includes("AI 运行已取消")) {
         const completedAt = Date.now();
@@ -724,6 +734,7 @@ export function useAiAgent({
     if (pausePending) pauseQueue(queueRef.current.length > 0);
     const activeRun = activeRunRef.current;
     if (!activeRun || activeRun.cancelRequested) return;
+    flushDelta(activeRun);
     activeRun.cancelRequested = true;
     setStopping(true);
     await invoke("cancel_ai_run", { runId: activeRun.runId }).catch(() => undefined);
@@ -831,6 +842,7 @@ export function useAiAgent({
     queueRef.current = [];
     const activeRun = activeRunRef.current;
     if (!activeRun) return;
+    if (activeRun.pendingDelta) clearTimeout(activeRun.pendingDelta.timer);
     activeRun.unlisten?.();
     void invoke("cancel_ai_run", { runId: activeRun.runId }).catch(() => undefined);
     activeRunRef.current = undefined;
