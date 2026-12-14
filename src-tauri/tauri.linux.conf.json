@@ -1,0 +1,5 @@
+{
+  "build": {
+    "features": ["keyring/sync-secret-service", "keyring/crypto-rust"]
+  }
+}

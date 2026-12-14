@@ -6,6 +6,12 @@ sshStar is a compact Tauri desktop workspace for managing SSH servers. Each serv
 
 The desktop product, window title, and executable are named `sshStar` (`sshStar.exe` on Windows). Application data and credentials use the `com.sshstar.app` identifier. The Windows database is stored at `%APPDATA%/com.sshstar.app/sshStar.sqlite3`, and encryption keys and managed SSH private keys are stored at `~/.sshStar/`. The application starts with independent data and credentials under this identity.
 
+## Linux x86_64
+
+从 [GitHub Releases](https://github.com/1340896123/sshStart/releases/latest) 下载一种安装包。Ubuntu 或 Debian 使用 `sudo apt install ./sshStar_*_amd64.deb`，Fedora 使用 `sudo dnf install ./sshStar-*.x86_64.rpm`。使用 AppImage 时，先执行 `chmod +x sshStar_*_amd64.AppImage`，再启动该文件。v0.1.11 使用 Ubuntu 24.04 构建，需要 glibc 2.39 或更新版本。
+
+保存 SSH 密码、私钥口令和 AI 密钥需要桌面会话中已解锁的 Secret Service，例如 GNOME Keyring。Linux 版的校验值在 `SHA256SUMS-linux-x86_64.txt` 中。在下载目录运行 `sha256sum --check --ignore-missing SHA256SUMS-linux-x86_64.txt` 可校验已下载的安装包。
+
 ## Included
 
 - Server profiles grouped by environment, with password or private-key authentication
