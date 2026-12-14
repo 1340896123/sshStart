@@ -92,10 +92,10 @@ jobs:
       - name: Test the installed app and the desktop credential store
         run: |
           sudo apt-get install -y ./packages/*.deb
-          bin=$(dpkg-deb -c packages/*.deb | awk '$6 ~ /^\.\/usr\/bin\/[^/]+$/ {print substr($6,2)}')
+          bin=$(command -v sshStar)
           test -x "$bin"
           export bin
-          dbus-run-session -- xvfb-run -a bash -euo pipefail <<'TEST'
+          dbus-run-session -- xvfb-run -a bash -euxo pipefail <<'TEST'
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets
           export LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1
