@@ -47,6 +47,17 @@ class SidebarTests(unittest.TestCase):
     def button(self, panel):
         return self.page.locator(f'.activity-button[aria-controls="{panel}"]')
 
+    def drag_ai_pane_to_width(self, width):
+        separator = self.page.get_by_role("separator", name="调整 AI 助手宽度")
+        x, y, current_width = separator.evaluate("""splitter => {
+            const box = splitter.getBoundingClientRect();
+            return [box.x + box.width / 2, box.y + box.height / 2, splitter.nextElementSibling.getBoundingClientRect().width];
+        }""")
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x + current_width - width, y, steps=8)
+        self.page.mouse.up()
+
     def check_navigation(self):
         buttons = self.page.locator(".activity-button[aria-controls]")
         for button in buttons.all():
@@ -495,7 +506,8 @@ class SidebarTests(unittest.TestCase):
         pane.get_by_role("textbox", name="给 AI 助手发送消息").click(position={"x": 10, "y": 10})
         expect(context).to_have_count(0)
         self.page.set_viewport_size({"width": 960, "height": 620})
-        self.page.get_by_role("separator", name="调整 AI 助手宽度").press("Home")
+        self.drag_ai_pane_to_width(300)
+        expect(pane).to_have_css("width", "300px")
         for name in ["会话统计", "当前会话 Token 用量", "上下文用量"]:
             trigger = pane.get_by_role("button", name=name, exact=True)
             trigger.click()
@@ -541,14 +553,14 @@ class SidebarTests(unittest.TestCase):
     def test_ai_composer_controls_fit_narrow_pane(self):
         self.open_session()
         separator = self.page.get_by_role("separator", name="调整 AI 助手宽度")
-        min_width = f'{separator.get_attribute("aria-valuemin")}px'
         pane = self.page.locator(".workspace-session.active .ai-pane")
-        for key in ["Home", "End"]:
-            separator.press(key)
-            if key == "Home":
-                expect(pane).to_have_css("width", min_width)
+        for layout in ["narrow", "wide"]:
+            if layout == "narrow":
+                self.drag_ai_pane_to_width(300)
+                expect(pane).to_have_css("width", "300px")
             else:
-                expect(pane).not_to_have_css("width", min_width)
+                separator.press("End")
+                expect(pane).not_to_have_css("width", "300px")
             overflowing_controls = pane.evaluate("""pane => {
                 const bounds = pane.getBoundingClientRect();
                 const selectors = ['.composer-add-button', '.approval-policy-control', '.composer-model-trigger', '.send-button'];
@@ -566,7 +578,7 @@ class SidebarTests(unittest.TestCase):
                 const box = picker.getBoundingClientRect();
                 return box.left >= bounds.left && box.right <= bounds.right;
             }"""))
-            pane.screenshot(path=str(OUTPUT / f"ai-composer-{key.lower()}.png"))
+            pane.screenshot(path=str(OUTPUT / f"ai-composer-{layout}.png"))
             self.page.keyboard.press("Escape")
 
     def test_ai_model_picker_fits_minimum_window_with_multiline_draft(self):
@@ -647,7 +659,7 @@ class SidebarTests(unittest.TestCase):
         draft.fill("保留输入框中的草稿")
         queue = pane.get_by_role("region", name="待发送消息队列")
         expect(queue.locator("li")).to_have_count(3)
-        self.page.get_by_role("separator", name="调整 AI 助手宽度").press("Home")
+        self.drag_ai_pane_to_width(300)
         queue.get_by_role("button", name="编辑：排队 B", exact=True).click()
         editor = queue.get_by_role("textbox", name="编辑排队消息", exact=True)
         expect(editor).to_be_focused()
@@ -1113,6 +1125,31 @@ class SidebarTests(unittest.TestCase):
         tabs.last.press("Delete")
         expect(tabs).to_have_count(1)
         expect(tabs.first).to_be_focused()
+
+    def test_ai_splitter_drags_to_both_workspace_edges(self):
+        self.page.set_viewport_size({"width": 960, "height": 620})
+        separator = self.page.get_by_role("separator", name="调整 AI 助手宽度")
+        workspace = self.page.locator(".workspace")
+        pane = workspace.locator(".workspace-session.active .ai-pane")
+        max_width = workspace.bounding_box()["width"] - separator.bounding_box()["width"]
+        expect(separator).to_have_attribute("aria-valuemax", f"{max_width:g}")
+
+        self.drag_ai_pane_to_width(0)
+        expect(pane).to_have_css("width", "0px")
+        self.drag_ai_pane_to_width(max_width)
+        expect(pane).to_have_css("width", f"{max_width:g}px")
+        self.drag_ai_pane_to_width(240)
+        expect(pane).to_have_css("width", "240px")
+
+        self.open_session()
+        self.drag_ai_pane_to_width(max_width)
+        expect(pane).to_have_css("width", f"{max_width:g}px")
+        expect(workspace.locator(".operations-column")).to_be_hidden()
+        separator.press("Home")
+        expect(pane).to_have_css("width", "0px")
+        expect(workspace.locator(".terminal-status")).to_be_visible()
+        self.drag_ai_pane_to_width(300)
+        expect(pane.get_by_role("textbox", name="给 AI 助手发送消息")).to_be_visible()
 
     def test_narrow_window_keeps_panels_inside_workspace(self):
         self.open_session()

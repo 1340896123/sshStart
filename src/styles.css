@@ -1656,12 +1656,25 @@ kbd {
   display: flex;
 }
 
+.workspace-main {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  overflow: clip;
+}
+
+.workspace[data-operations-collapsed="true"] .workspace-main,
+.workspace[data-ai-collapsed="true"] .ai-pane {
+  visibility: hidden;
+}
+
 .operations-column {
   position: relative;
-  min-width: var(--operations-min-width);
+  min-width: 0;
   min-height: 0;
   flex: 1;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) 7px auto;
   padding: 8px;
 }
@@ -3191,11 +3204,12 @@ body.is-resizing-rows .system-dock {
   container: ai-pane / inline-size;
   position: relative;
   width: var(--ai-pane-width, clamp(330px, 29vw, 410px));
-  min-width: 300px;
-  max-width: 50%;
-  flex: 0 1 var(--ai-pane-width, clamp(330px, 29vw, 410px));
+  min-width: 0;
+  flex: 0 1 auto;
   min-height: 0;
+  overflow: clip;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   background: var(--surface-raised);
 }
