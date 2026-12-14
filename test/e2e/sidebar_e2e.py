@@ -658,17 +658,25 @@ class SidebarTests(unittest.TestCase):
         draft.press("Enter")
         queue = pane.get_by_role("region", name="待发送消息队列")
         row = queue.get_by_role("listitem")
-        for width in [620, 180]:
+        for width in [620, 300, 180]:
             self.drag_ai_pane_to_width(width)
             expect(pane).to_have_css("width", f"{width}px")
             expect(row.get_by_role("button")).to_have_count(3)
             self.assertEqual(row.evaluate("""row => {
                 const bounds = row.getBoundingClientRect();
+                const preview = row.querySelector('strong').getBoundingClientRect();
+                const lineCenter = preview.top + preview.height / 2;
                 return Array.from(row.querySelectorAll('button')).filter(button => {
                     const box = button.getBoundingClientRect();
-                    return box.left < bounds.left || box.right > bounds.right;
+                    return box.left < preview.right || box.right > bounds.right
+                        || Math.abs(box.top + box.height / 2 - lineCenter) > 1;
                 }).map(button => button.title);
             }"""), [])
+            action_label = row.locator(".ai-pending-text-action span").first
+            if width == 180:
+                expect(action_label).to_be_hidden()
+            else:
+                expect(action_label).to_be_visible()
         self.assertLess(len(row.locator("strong").inner_text()), 200)
         row.get_by_role("button", name="编辑：").click()
         editor = row.get_by_role("textbox", name="编辑排队消息", exact=True)
