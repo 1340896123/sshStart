@@ -4882,11 +4882,12 @@ body.is-resizing-rows .system-dock {
 .ai-pending-queue header { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; padding: 0 4px; font-size: 11px; }
 .ai-pending-queue header span, .ai-pending-queue header button { display: flex; align-items: center; gap: 5px; }
 .ai-pending-queue ol { max-height: 108px; overflow-y: auto; margin: 0; padding: 0; list-style: none; scrollbar-width: thin; }
-.ai-pending-queue li { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 2px 4px; }
+.ai-pending-queue li { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-height: 32px; padding: 2px 4px; }
 .ai-pending-queue li + li { border-top: 1px solid var(--border); }
-.ai-pending-queue li > svg { flex-shrink: 0; color: var(--muted-2); }
-.ai-pending-copy { flex: 1; min-width: 0; }
-.ai-pending-copy strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; line-height: 1.6; }
+.ai-pending-copy { display: flex; flex: 1 1 9rem; min-width: 0; align-items: center; gap: 8px; }
+.ai-pending-copy > svg { flex-shrink: 0; color: var(--muted-2); }
+.ai-pending-copy strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; line-height: 1.6; }
+.ai-pending-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; max-width: 100%; margin-inline-start: auto; }
 .ai-pending-queue button { min-width: 26px; min-height: 26px; display: grid; flex-shrink: 0; place-items: center; padding: 4px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; }
 .ai-pending-queue button:hover { background: var(--surface-muted); color: var(--accent-strong); }
 .ai-pending-queue .ai-pending-text-action { display: flex; align-items: center; gap: 3px; }
@@ -4894,8 +4895,8 @@ body.is-resizing-rows .system-dock {
 .ai-pending-editor { width: 100%; min-width: 0; padding: 4px 0; }
 .ai-pending-editor textarea { width: 100%; min-height: 64px; max-height: 140px; display: block; resize: vertical; padding: 8px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface-raised); color: var(--fg); font: inherit; font-size: 12px; line-height: 1.6; }
 .ai-pending-editor textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.ai-pending-edit-actions { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
-.ai-pending-edit-actions small { flex: 1; min-width: 0; color: var(--muted); font-size: 10px; }
+.ai-pending-edit-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 6px; }
+.ai-pending-edit-actions small { flex: 1 1 7em; min-width: 0; color: var(--muted); font-size: 10px; }
 .ai-pending-edit-actions button { padding-inline: 8px; }
 .ai-pending-edit-actions .ai-pending-save { background: var(--accent-soft); color: var(--accent-strong); }
 .ai-pending-edit-attachments { margin: 5px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }

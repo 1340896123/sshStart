@@ -647,6 +647,41 @@ class SidebarTests(unittest.TestCase):
         expect(queue).to_have_count(0)
         self.finish_ai(pane)
 
+    def test_ai_long_pending_message_keeps_actions_available(self):
+        self.open_session()
+        self.mock_ai()
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        draft = pane.get_by_role("textbox", name="给 AI 助手发送消息")
+        self.send_ai(pane, "当前任务")
+        prompt = "下载 https://example.test/" + "a" * 4096 + "\n保留这一行"
+        draft.fill(prompt)
+        draft.press("Enter")
+        queue = pane.get_by_role("region", name="待发送消息队列")
+        row = queue.get_by_role("listitem")
+        for width in [620, 180]:
+            self.drag_ai_pane_to_width(width)
+            expect(pane).to_have_css("width", f"{width}px")
+            expect(row.get_by_role("button")).to_have_count(3)
+            self.assertEqual(row.evaluate("""row => {
+                const bounds = row.getBoundingClientRect();
+                return Array.from(row.querySelectorAll('button')).filter(button => {
+                    const box = button.getBoundingClientRect();
+                    return box.left < bounds.left || box.right > bounds.right;
+                }).map(button => button.title);
+            }"""), [])
+        self.assertLess(len(row.locator("strong").inner_text()), 200)
+        row.get_by_role("button", name="编辑：").click()
+        editor = row.get_by_role("textbox", name="编辑排队消息", exact=True)
+        expect(editor).to_have_value(prompt)
+        editor.fill(prompt + "\n修改内容")
+        row.get_by_role("button", name="保存编辑", exact=True).click()
+        row.get_by_role("button", name="编辑：").click()
+        expect(editor).to_have_value(prompt + "\n修改内容")
+        row.get_by_role("button", name="取消编辑", exact=True).click()
+        row.get_by_role("button", name="移除待发送消息：").click()
+        expect(queue).to_have_count(0)
+        self.finish_ai(pane)
+
     def test_ai_edit_pending_message_keeps_order_and_composer_draft(self):
         self.open_session()
         self.mock_ai()
