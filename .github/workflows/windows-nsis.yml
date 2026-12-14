@@ -11,7 +11,10 @@ permissions:
 
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || startsWith(github.event.head_commit.message, 'chore(release): build NSIS v')
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.ref_type == 'tag' ||
+      startsWith(github.event.head_commit.message, 'chore(release): build NSIS v')
     runs-on: windows-2022
     timeout-minutes: 60
     outputs:
