@@ -1,0 +1,84 @@
+name: Windows NSIS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || startsWith(github.event.head_commit.message, 'chore(release): build NSIS v')
+    runs-on: windows-2022
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C lto=off -C embed-bitcode=no'
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Check release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or $version -ne (Get-Content -Raw package.json | ConvertFrom-Json).version) {
+            throw "Invalid or inconsistent version $version"
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Version does not match $env:GITHUB_REF_NAME"
+          }
+          "tag=v$version" >> $env:GITHUB_OUTPUT
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - name: Set up stable Rust MSVC
+        run: rustup update stable --no-self-update
+      - run: npm ci
+      - name: Build x64 installer
+        run: npm run tauri build -- --bundles nsis
+      - name: Check installer and record SHA-256
+        shell: pwsh
+        working-directory: src-tauri/target/release/bundle/nsis
+        run: |
+          $name = "sshStar_${env:VERSION}_x64-setup.exe"
+          $file = Get-Item -LiteralPath $name -ErrorAction Stop
+          if ($file.Length -le 0) { throw 'Empty installer' }
+          $sha = (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $name" | Set-Content SHA256SUMS.txt -Encoding ascii
+          "$name ($($file.Length) bytes) SHA256 $sha" >> $env:GITHUB_STEP_SUMMARY
+          Get-Content SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sshStar-${{ steps.version.outputs.tag }}-windows-x64-nsis
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/SHA256SUMS.txt
+
+  tag:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the exact commit that produced the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          [[ "${MESSAGE%%$'\n'*}" == "chore(release): build NSIS $TAG" ]]
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
