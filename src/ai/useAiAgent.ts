@@ -111,6 +111,7 @@ const usageFromEvent = (event: Extract<AiAgentEvent, { type: "usage" }>): AiToke
   available: event.available,
   inputTokens: event.inputTokens,
   outputTokens: event.outputTokens,
+  ...(event.summaryOutputTokens !== undefined ? { summaryOutputTokens: event.summaryOutputTokens } : {}),
   totalTokens: event.totalTokens,
   cachedTokens: event.cachedTokens,
   reasoningTokens: event.reasoningTokens,
@@ -118,6 +119,23 @@ const usageFromEvent = (event: Extract<AiAgentEvent, { type: "usage" }>): AiToke
   ...(event.contextBreakdown ? { contextBreakdown: event.contextBreakdown } : {}),
   requests: event.requests,
 });
+
+// The pending user/assistant pair is already in the list. Keep the transcript
+// intact and let Rust validate the summary against the messages it covers.
+function requestContext(messages: AiMessage[], retry?: AiMessage) {
+  if (retry?.contextSummary) return { previousTokens: 0, summary: retry.contextSummary };
+  const prior = messages.length - 3;
+  const latest = messages[prior];
+  const previousTokens = latest?.role === "assistant" && latest.status === "completed" && latest.usage?.available
+    ? latest.usage.contextTokens : 0;
+  for (let i = prior; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === "assistant" && message.status === "completed" && message.contextSummary) {
+      return { previousTokens, summary: message.contextSummary };
+    }
+  }
+  return { previousTokens };
+}
 
 export function useAiAgent({
   config,
@@ -128,6 +146,7 @@ export function useAiAgent({
 }: UseAiAgentOptions) {
   const [running, setRunning] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [compressing, setCompressing] = useState(false);
   const [retry, setRetry] = useState<{ messageId: string; seconds: number }>();
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string>();
   const [pendingMessages, setPendingMessages] = useState<PendingAiMessage[]>([]);
@@ -417,6 +436,12 @@ export function useAiAgent({
     }
     flushDelta(activeRun);
     switch (event.type) {
+      case "context_compression":
+        setCompressing(event.running);
+        if (event.summary) {
+          updateAssistant(messageId, (message) => ({ ...message, contextSummary: event.summary }));
+        }
+        break;
       case "run_started":
         activeRun.runtimeStarted = true;
         if (activeRun.cancelRequested) {
@@ -570,6 +595,7 @@ export function useAiAgent({
       messageType: "text",
       content: "",
       modelMessages: retryModelMessages,
+      contextSummary: retryMessage?.contextSummary,
       createdAt: now,
       updatedAt: now,
       status: "started",
@@ -592,6 +618,7 @@ export function useAiAgent({
       if (activeRunRef.current.cancelRequested) return;
       const result = await invoke<AiRunResult>("run_ai_agent", {
         config: input.config,
+        context: input.config?.autoCompressContext ? requestContext(pendingMessages, retryMessage) : undefined,
         server,
         messages: (() => {
           const next = pendingMessages
@@ -658,6 +685,7 @@ export function useAiAgent({
           messageType: message.toolCalls?.length ? "tool" : "text",
           usage: result.usage,
           modelMessages: result.modelMessages,
+          contextSummary: result.contextSummary ?? message.contextSummary,
           approval: undefined,
           approvalState: message.approvalState === "rejected" ? "rejected" : undefined,
           status: "completed",
@@ -718,6 +746,7 @@ export function useAiAgent({
         setResolvingApprovalId(undefined);
         setRunning(false);
         setStopping(false);
+        setCompressing(false);
         const lastMessage = messagesRef.current[messagesRef.current.length - 1];
         if (!activeRun.cancelRequested && lastMessage?.id === assistantMessage.id && lastMessage.status === "error") {
           scheduleRetry(assistantMessage.id, input);
@@ -851,6 +880,7 @@ export function useAiAgent({
   return {
     running,
     stopping,
+    compressing,
     retry,
     pendingMessages,
     queuePaused,

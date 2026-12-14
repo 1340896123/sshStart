@@ -6,13 +6,14 @@ interface Props {
   message?: AiMessage;
   running: boolean;
   stopping: boolean;
+  compressing: boolean;
   resolvingApprovalId?: string;
   hidden: boolean;
 }
 
 const isActive = (status: string) => status === "started" || status === "running";
 
-function activityFor({ message, running, stopping, resolvingApprovalId }: Props) {
+function activityFor({ message, running, stopping, compressing, resolvingApprovalId }: Props) {
   if (!message) return { phase: "idle", label: "待命", detail: "等待任务", Icon: Clock3, announcement: "" };
   if (message.status === "error") {
     const detail = message.error || "本轮请求未完成";
@@ -24,6 +25,7 @@ function activityFor({ message, running, stopping, resolvingApprovalId }: Props)
     if (message.status === "cancelled") return { phase: "cancelled", label: "已停止", detail: "本轮任务已停止", Icon: CircleStop, announcement: "助手已停止。" };
     return { phase: "interrupted", label: "未完成", detail: "上次任务未完成", Icon: AlertCircle, announcement: "上次助手任务未完成。" };
   }
+  if (compressing) return { phase: "compressing", label: "压缩上下文", detail: "正在整理较早的对话与命令结果", Icon: LoaderCircle, announcement: "正在压缩上下文。" };
   if (message.approvalState === "pending" && message.approval) {
     const resolving = resolvingApprovalId === message.approval.id;
     return {

@@ -43,7 +43,7 @@ import {
   type ServerKeyPathUpdate,
 } from "../storage";
 import { useCloudSyncStatus } from "../useCloudSyncStatus";
-import { DEFAULT_AI_TOOL_SETTINGS, normalizeAiConfig, OFFICIAL_CLOUD_SYNC_ENDPOINT, type AiConfig, type AiToolKey, type ServerProfile } from "../types";
+import { DEFAULT_AI_TOOL_SETTINGS, normalizeAiConfig, OFFICIAL_CLOUD_SYNC_ENDPOINT, validCompressionThreshold, type AiConfig, type AiToolKey, type ServerProfile } from "../types";
 
 import { AiProviderSettings } from "./AiProviderSettings";
 
@@ -83,7 +83,7 @@ const SETTINGS_SECTIONS: Array<{
   icon: typeof Bot;
 }> = [
   { id: "model", label: "模型提供商", description: "提供商、密钥、模型与思考强度", icon: Bot },
-  { id: "agent", label: "Agent", description: "运行参数与系统提示词", icon: SlidersHorizontal },
+  { id: "agent", label: "Agent", description: "上下文压缩、运行参数与系统提示词", icon: SlidersHorizontal },
   { id: "tools", label: "工具能力", description: "远端命令与执行策略", icon: Wrench },
   { id: "server-data", label: "导入导出", description: "服务器列表与密钥策略", icon: Download },
   { id: "security", label: "安全策略", description: "风险提示与审批模型", icon: ShieldCheck },
@@ -194,8 +194,13 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
       setError("请填写或选择模型");
       return;
     }
-    if (!Number.isInteger(value.contextWindow) || value.contextWindow < 1) {
+    if (!Number.isSafeInteger(value.contextWindow) || value.contextWindow < 1) {
       setError("上下文大小需为正整数");
+      return;
+    }
+    if (!validCompressionThreshold(value.contextCompressionThreshold)) {
+      setError("自动压缩阈值需为 1–100 之间的整数");
+      setActiveSection("agent");
       return;
     }
     if (!Number.isInteger(value.maxOutputTokens) || value.maxOutputTokens < 256) {
@@ -535,9 +540,36 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
                 <section className="settings-panel">
                   <header><strong>Agent 运行参数</strong><small>由 Rig 管理多轮调用、工具循环和 provider 差异</small></header>
                   <label className="settings-config-row">
-                    <span className="settings-row-copy"><strong>最大上下文</strong><small>模型上下文预算；sshStar 不额外限制可填写的上限</small></span>
+                    <span className="settings-row-copy"><strong>最大上下文</strong><small>请按当前模型支持的上下文长度填写</small></span>
                     <span className="settings-number-control"><input className="settings-input settings-mono-input" type="number" min={1} step={1} value={value.contextWindow} onChange={(event) => setValue({ ...value, contextWindow: Number(event.target.value) })} /><em>tokens</em></span>
                   </label>
+                  <label className="settings-config-row">
+                    <span className="settings-row-copy"><strong>自动压缩上下文</strong><small>保留完整聊天记录</small></span>
+                    <span className="settings-toggle-control">
+                      <input type="checkbox" aria-label="自动压缩上下文" checked={value.autoCompressContext}
+                        onChange={(event) => setValue({ ...value, autoCompressContext: event.target.checked,
+                          contextCompressionThreshold: validCompressionThreshold(value.contextCompressionThreshold)
+                            ? value.contextCompressionThreshold : savedValue.contextCompressionThreshold })} />
+                      <span className="switch" aria-hidden="true" />
+                      <span>用当前模型总结较早的对话，会额外消耗 Token</span>
+                    </span>
+                  </label>
+                  {value.autoCompressContext && <div className="settings-config-row">
+                    <span className="settings-row-copy"><strong>自动压缩阈值</strong>
+                      <small>{validCompressionThreshold(value.contextCompressionThreshold) && value.contextWindow > 0
+                        ? `预计达到 ${Math.ceil(value.contextWindow * value.contextCompressionThreshold / 100).toLocaleString("zh-CN")} Token 时触发`
+                        : "请输入 1–100 之间的整数"}</small>
+                    </span>
+                    <span className="settings-range-control compression-threshold">
+                      <input type="range" min={1} max={100} step={1} aria-label="调整自动压缩阈值"
+                        value={value.contextCompressionThreshold} onChange={(event) => setValue({ ...value, contextCompressionThreshold: Number(event.target.value) })} />
+                      <span className="settings-number-control">
+                        <input className="settings-input settings-mono-input" type="number" required min={1} max={100} step={1} aria-label="自动压缩阈值"
+                          value={value.contextCompressionThreshold || ""} onChange={(event) => setValue({ ...value, contextCompressionThreshold: Number(event.target.value) })} />
+                        <em>%</em>
+                      </span>
+                    </span>
+                  </div>}
                   <label className="settings-config-row">
                     <span className="settings-row-copy"><strong>输出长度</strong><small>单次回答最多生成的 tokens 数</small></span>
                     <span className="settings-number-control"><input className="settings-input settings-mono-input" type="number" min={256} step={1} value={value.maxOutputTokens} onChange={(event) => setValue({ ...value, maxOutputTokens: Number(event.target.value) })} /><em>tokens</em></span>

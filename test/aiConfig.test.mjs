@@ -93,3 +93,22 @@ test("persisted configs omit every key and restore keys only for matching provid
   const legacy = normalizeAiConfig({ endpoint: "https://legacy.example", model: "legacy" }, config);
   assert.equal(legacy.apiKey, "");
 });
+
+test("context compression defaults, limits and opt-out survive saving and model changes", () => {
+  const legacy = normalizeAiConfig({ contextWindow: 128000 });
+  assert.equal(legacy.autoCompressContext, true);
+  assert.equal(legacy.contextCompressionThreshold, 80);
+  for (const value of [1, 70, 100]) {
+    const config = normalizeAiConfig({ ...multiProviderConfig(), autoCompressContext: false, contextCompressionThreshold: value });
+    const saved = JSON.parse(JSON.stringify(stripAiConfigSecrets(config)));
+    const restored = changeAiModelSettings(normalizeAiConfig(saved), { providerId: "second" });
+    assert.equal(restored.autoCompressContext, false);
+    assert.equal(restored.contextCompressionThreshold, value);
+  }
+  const fallback = normalizeAiConfig({ autoCompressContext: false, contextCompressionThreshold: 65 });
+  for (const invalid of [0, -1, 101, 80.5, "70", null, NaN]) {
+    const config = normalizeAiConfig({ autoCompressContext: "false", contextCompressionThreshold: invalid }, fallback);
+    assert.equal(config.autoCompressContext, false);
+    assert.equal(config.contextCompressionThreshold, 65);
+  }
+});

@@ -52,6 +52,14 @@ AI settings accept endpoints implementing the OpenAI `chat/completions` schema a
 
 In **Settings → 模型提供商**, the left tree groups models under their providers. Select a provider to edit its Base URL, API mode (Chat Completions or Responses), and API key on the right; select a model to edit its ID, available reasoning levels, and default level. Add models manually or from the provider's model list. The tree supports collapsing providers and arrow-key navigation. The AI assistant composer switches between configured providers, models, and reasoning levels, remembering the last selection for each model. Existing single-provider settings migrate automatically; provider keys remain in the system credential store and are included only in encrypted cloud sync.
 
+### 自动压缩上下文
+
+在 **设置 → Agent** 中按实际模型填写「最大上下文」。自动压缩默认开启，阈值可设为 1%–100%，默认 80%。例如最大上下文为 128,000 Token 时，默认在预计输入达到 102,400 Token 时触发。这个比例用于决定何时开始压缩，不能保证单条超长输入一定能放进模型窗口。
+
+每次发送消息或返回 SSH 命令结果前，sshStar 都会结合最近一次的输入用量和本次请求估算占用。达到阈值时，当前模型会在不调用 SSH 工具的情况下总结较早的记录。摘要会随会话保存，后续请求会复用它。原始聊天记录保持完整，关闭自动压缩后会恢复发送完整历史。
+
+生成摘要会额外消耗 Token。模型无法生成可用摘要时，助手会改用本地摘录。点击输入框下方的「上下文用量」可查看阈值和最近一次压缩方式。
+
 ## Cloud sync service contract
 
 Cloud sync is intentionally backend-agnostic. Configure the API root in Settings → Cloud Sync (or set `VITE_SSHSTAR_SYNC_API_URL` before building). The service must expose:

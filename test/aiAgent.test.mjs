@@ -692,3 +692,50 @@ test("stopping or failing before the next render preserves every streamed chunk"
     });
   }
 });
+
+test("a saved summary is reused with the latest input count and the complete transcript", async t => {
+  const summary = { text: "项目在 /srv/app", covered: 2, digest: "prefix", local: false };
+  const input = { content: "继续", attachments: [], allowTools: true, config: { autoCompressContext: true } };
+  const prior = [
+    { id: "first", role: "user", content: "原始任务", status: "completed" },
+    { id: "answer", role: "assistant", content: "第一轮结果", status: "completed", usage },
+  ];
+  const h = await setup(t, "request", undefined, prior, input);
+  await h.emit({ type: "context_compression", running: true });
+  assert.equal(h.agent().compressing, true);
+  await h.emit({ type: "context_compression", running: false });
+  assert.equal(h.agent().compressing, false);
+  await h.finish({ content: "完成", usage, contextSummary: summary });
+  const persisted = JSON.parse(JSON.stringify(h.messages()));
+  assert.deepEqual(persisted.at(-1).contextSummary, summary);
+  assert.deepEqual(persisted.slice(0, 2), prior);
+  await h.replaceMessages(persisted);
+  await act(async () => { await h.agent().start(input); });
+  const enabled = h.calls.filter(({ command }) => command === "run_ai_agent").at(-1).args;
+  assert.deepEqual(enabled.context, { summary, previousTokens: usage.contextTokens });
+  assert.equal(enabled.conversationId, "first");
+  assert.equal(enabled.messages[0].content, "原始任务");
+  await act(async () => { await h.agent().start({ ...input, config: { autoCompressContext: false } }); });
+  const disabled = h.calls.filter(({ command }) => command === "run_ai_agent").at(-1).args;
+  assert.equal(disabled.context, undefined);
+  assert.equal(disabled.messages[0].content, "原始任务");
+});
+
+test("a retry after compression carries the verified summary without reusing a stale token count", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const input = { content: "继续", attachments: [], allowTools: true, config: { autoCompressContext: true } };
+  const summary = { text: "已检查磁盘", covered: 2, digest: "prefix", local: false };
+  const h = await setup(t, "request", undefined, [
+    { id: "first", role: "user", content: "检查磁盘", status: "completed" },
+    { id: "response", role: "assistant", content: "已检查", status: "completed", usage },
+  ], input);
+  await h.emit({ type: "context_compression", running: false, summary });
+  await h.emit({ type: "run_failed", error: "连接中断" });
+  await act(async () => { h.run.reject("连接中断"); });
+  const retry = h.nextRun();
+  await act(async () => { t.mock.timers.tick(5000); });
+  const args = h.calls.filter(({ command }) => command === "run_ai_agent").at(-1).args;
+  assert.deepEqual(args.context, { previousTokens: 0, summary });
+  await act(async () => { retry.resolve({ content: "已继续", usage }); });
+  assert.deepEqual(h.latest().contextSummary, summary);
+});

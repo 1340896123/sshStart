@@ -3509,7 +3509,7 @@ body.is-resizing-rows .system-dock {
 .ai-run-status-copy strong { flex-shrink: 0; }
 .ai-run-status-copy > span { overflow: hidden; color: var(--muted); font-size: 11px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .ai-run-elapsed { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; color: var(--muted); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
-.ai-run-status[data-state="starting"] .ai-run-status-icon > svg { animation: spin 1s linear infinite; }
+.ai-run-status:is([data-state="starting"], [data-state="compressing"]) .ai-run-status-icon > svg { animation: spin 1s linear infinite; }
 .ai-run-status:is([data-state="idle"], [data-state="cancelled"]) .ai-run-status-icon { color: var(--muted); background: var(--surface-muted); }
 .ai-run-status[data-state="completed"] .ai-run-status-icon { color: var(--success); background: color-mix(in srgb, var(--success) 10%, var(--surface-raised)); }
 .ai-run-status:is([data-state="approval"], [data-state="reviewing"], [data-state="interrupted"], [data-state="stopping"]) .ai-run-status-icon { color: var(--warn); background: var(--warn-soft); }
@@ -4950,7 +4950,7 @@ body.is-resizing-rows .system-dock {
 
 @media (prefers-reduced-motion: reduce) {
   .ai-loading-icon,
-  .ai-run-status[data-state="starting"] .ai-run-status-icon > svg { animation: none; }
+  .ai-run-status:is([data-state="starting"], [data-state="compressing"]) .ai-run-status-icon > svg { animation: none; }
   .ai-composer,
   .composer-add-button,
   .send-button,
@@ -6909,6 +6909,14 @@ body.is-resizing-rows .system-dock {
 .settings-range-control input {
   width: 100%;
   accent-color: var(--accent);
+}
+
+.settings-range-control.compression-threshold {
+  grid-template-columns: minmax(0, 1fr) 82px;
+}
+
+.compression-threshold .settings-input {
+  padding-right: 24px;
 }
 
 .settings-range-control output {

@@ -58,9 +58,10 @@ export function conversationStatistics(messages: AiMessage[], now = Date.now()) 
         ttftMs += message.firstTokenAt - start;
         if (message.completedAt !== undefined && message.usage?.available && message.lastTokenAt !== undefined) {
           const duration = message.lastTokenAt - message.firstTokenAt - tools.duringGeneration;
-          if (duration > 0 && message.usage.outputTokens > 0) {
+          const replyTokens = message.usage.outputTokens - (message.usage.summaryOutputTokens ?? 0);
+          if (duration > 0 && replyTokens > 0) {
             generationMs += duration;
-            generatedTokens += message.usage.outputTokens;
+            generatedTokens += replyTokens;
           }
         }
       }

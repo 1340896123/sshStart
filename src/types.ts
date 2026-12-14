@@ -180,10 +180,19 @@ export interface AiContextBreakdown {
   conversationTokens: number;
 }
 
+/** The backend verifies the covered Rig messages before reusing this summary. */
+export interface AiContextSummary {
+  text: string;
+  covered: number;
+  digest: string;
+  local: boolean;
+}
+
 export interface AiTokenUsage {
   available: boolean;
   inputTokens: number;
   outputTokens: number;
+  summaryOutputTokens?: number;
   totalTokens: number;
   cachedTokens: number;
   reasoningTokens: number;
@@ -259,6 +268,7 @@ export interface AiMessage {
   lastTokenAt?: number;
   /** Opaque Rig transcript for this reply, including tool calls and results. */
   modelMessages?: unknown[];
+  contextSummary?: AiContextSummary;
   createdAt: number;
   updatedAt: number;
   completedAt?: number;
@@ -356,6 +366,8 @@ export interface AiConfig {
   reviewerProviderId: string;
   reviewerModel: string;
   contextWindow: number;
+  autoCompressContext: boolean;
+  contextCompressionThreshold: number;
   maxOutputTokens: number;
   temperature: number;
   systemPrompt: string;
@@ -390,6 +402,8 @@ export const DEFAULT_AI_CONFIG: AiConfig = {
   reviewerProviderId: "default",
   reviewerModel: "",
   contextWindow: 1000000,
+  autoCompressContext: true,
+  contextCompressionThreshold: 80,
   maxOutputTokens: 384000,
   temperature: 0.2,
   systemPrompt:
@@ -398,6 +412,9 @@ export const DEFAULT_AI_CONFIG: AiConfig = {
   serverImportExport: DEFAULT_SERVER_IMPORT_EXPORT_SETTINGS,
   cloudSync: DEFAULT_CLOUD_SYNC_SETTINGS,
 };
+
+export const validCompressionThreshold = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 100;
 
 export function normalizeAiConfig(config: AiConfigInput = {}, fallback: AiConfig = DEFAULT_AI_CONFIG): AiConfig {
   const systemPrompt = config.systemPrompt ?? fallback.systemPrompt;
@@ -451,6 +468,9 @@ export function normalizeAiConfig(config: AiConfigInput = {}, fallback: AiConfig
     reviewerProviderId: reviewerProvider?.id ?? "",
     reviewerModel: config.reviewerModel ?? fallback.reviewerModel,
     contextWindow: config.contextWindow ?? fallback.contextWindow,
+    autoCompressContext: typeof config.autoCompressContext === "boolean" ? config.autoCompressContext : fallback.autoCompressContext,
+    contextCompressionThreshold: validCompressionThreshold(config.contextCompressionThreshold)
+      ? config.contextCompressionThreshold : fallback.contextCompressionThreshold,
     maxOutputTokens: config.maxOutputTokens ?? fallback.maxOutputTokens,
     temperature: config.temperature ?? fallback.temperature,
     systemPrompt,
@@ -492,6 +512,7 @@ interface AiAgentEventBase {
 
 export type AiAgentEvent = AiAgentEventBase & (
   | { type: "run_started"; model: string; apiMode: string }
+  | { type: "context_compression"; running: boolean; summary?: AiContextSummary }
   | { type: "text_delta"; delta: string }
   | { type: "reasoning_delta"; delta: string }
   | {
@@ -527,6 +548,7 @@ export type AiAgentEvent = AiAgentEventBase & (
       available: boolean;
       inputTokens: number;
       outputTokens: number;
+      summaryOutputTokens?: number;
       totalTokens: number;
       cachedTokens: number;
       reasoningTokens: number;
@@ -544,5 +566,6 @@ export interface AiRunResult {
   reasoning?: string;
   usage: AiTokenUsage;
   modelMessages?: unknown[];
+  contextSummary?: AiContextSummary;
 }
 export type WorkspaceView = "terminal" | "files" | "split";

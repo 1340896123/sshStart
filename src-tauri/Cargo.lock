@@ -7781,6 +7781,7 @@ dependencies = [
  "keyring",
  "reqwest 0.12.28",
  "rig",
+ "rig-memory",
  "ring",
  "rusqlite",
  "serde",

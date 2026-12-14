@@ -222,6 +222,36 @@ class SidebarTests(unittest.TestCase):
         expect(draft).to_have_value("draft one\nkeep this text")
         self.check_navigation()
 
+    def test_agent_context_compression_settings(self):
+        def open_agent_settings():
+            self.page.get_by_title("设置", exact=True).click()
+            self.page.get_by_role("button", name="Agent", exact=True).click()
+
+        open_agent_settings()
+        enabled = self.page.get_by_role("checkbox", name="自动压缩上下文")
+        threshold = self.page.get_by_role("spinbutton", name="自动压缩阈值")
+        slider = self.page.get_by_role("slider", name="调整自动压缩阈值")
+        expect(enabled).to_be_checked()
+        expect(threshold).to_have_value("80")
+        self.page.get_by_role("spinbutton", name="最大上下文").fill("128000")
+        threshold.fill("70")
+        expect(slider).to_have_value("70")
+        expect(self.page.get_by_text("预计达到 89,600 Token 时触发")).to_be_visible()
+        slider.press("ArrowRight")
+        expect(threshold).to_have_value("71")
+        self.page.get_by_role("button", name="保存设置", exact=True).click()
+        self.page.get_by_role("button", name="关闭设置", exact=True).click()
+        open_agent_settings()
+        expect(threshold).to_have_value("71")
+        enabled.press("Space")
+        expect(threshold).to_have_count(0)
+        self.page.get_by_role("button", name="保存设置", exact=True).click()
+        self.page.get_by_role("button", name="关闭设置", exact=True).click()
+        open_agent_settings()
+        expect(enabled).not_to_be_checked()
+        enabled.press("Space")
+        expect(threshold).to_have_value("71")
+
     def test_ai_provider_tree_links_selection_and_supports_keyboard(self):
         self.open_session()
         self.page.get_by_role("button", name="助手设置", exact=True).click()

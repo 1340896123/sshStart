@@ -537,6 +537,7 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
           message={statusMessage}
           running={agent.running && agent.activeMessageId === statusMessage?.id}
           stopping={agent.stopping}
+          compressing={agent.compressing}
           resolvingApprovalId={agent.resolvingApprovalId}
           hidden={hidden}
         />
@@ -676,7 +677,8 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
         {pasteNotice && <p className="composer-notice" role="status">{pasteNotice}</p>}
         <div className="composer-meta">
           <p className="sr-only" id={`ai-composer-hint-${session.id}`}>Enter {agent.running ? "排队" : "发送"} · Shift + Enter 换行</p>
-          <AiConversationStats messages={messages} contextWindow={config.contextWindow} running={agent.running} hidden={hidden} />
+          <AiConversationStats messages={messages} contextWindow={config.contextWindow} running={agent.running} hidden={hidden}
+            compressionThreshold={config.autoCompressContext ? config.contextCompressionThreshold : undefined} />
         </div>
       </div>
     </aside>

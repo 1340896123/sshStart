@@ -19,6 +19,11 @@ test("parallel tool intervals are counted once and excluded from model time and 
   });
 });
 
+test("summary tokens are billed but excluded from the reply throughput", () => {
+  const compressed = { ...round, usage: { available: true, outputTokens: 500, summaryOutputTokens: 100 } };
+  assert.equal(conversationStatistics([compressed]).tokensPerSecond, 100);
+});
+
 test("legacy conversations and single-chunk replies do not invent missing timings", () => {
   const legacy = { ...round, runStartedAt: undefined, firstTokenAt: undefined, lastTokenAt: undefined };
   const result = conversationStatistics([legacy]);
