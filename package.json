@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 build",
+    "publish:win": "npm run build:win && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 publish",
     "test:sync": "node --experimental-test-module-mocks --test test/cloudSync*.test.mjs",
     "test:ai": "node --experimental-test-module-mocks --test test/ai*.test.mjs",
     "test:files": "node --experimental-test-module-mocks --test test/fileEditor.test.mjs test/monacoTheme.test.mjs",

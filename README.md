@@ -34,6 +34,18 @@ npm run tauri dev
 
 The browser-only preview is available with `npm run dev`. It uses interactive demo terminal, file, and AI data; native SSH, SFTP, system credentials, and remote AI tools require Tauri.
 
+## Windows 安装包与官网发布
+
+在 Windows x64 安装 Node.js 24、Rust stable MSVC、Visual Studio C++ 生成工具和 WebView2。在仓库根目录执行 `npm ci` 后，按需要选择命令。
+
+| 命令 | 结果 |
+| --- | --- |
+| `npm run build:win` | 构建一次桌面应用，将 NSIS EXE 和 MSI 安装包复制到根目录 `dist/`。 |
+| `npm run publish:win` | 自动运行 `build:win`，把本次 EXE 和 MSI 压缩为 ZIP，生成 SHA-256 校验文件并部署到 [官网](https://sshstar.123756.xyz/)。 |
+| `npm run publish:win -- -PackageOnly` | 执行相同构建和官网打包，生成本地文件后停止，不连接发布服务器。 |
+
+发布使用本机已有的 SSH 别名 `fwd`，需要能够通过 `ssh -o BatchMode=yes fwd` 登录并部署网站。详见[官网部署说明](website/README.md)。版本取自 `package.json`、`src-tauri/tauri.conf.json` 和 `src-tauri/Cargo.toml`，三个版本应保持一致。命令不会修改版本号或创建 GitHub Release。
+
 ## Build
 
 The independent product website lives in [`website/`](website/README.md). Run `npm run dev:website` for local development, `npm run build:website` to build it, and `npm run deploy:website` to publish it to the `fwd` SSH host. See the website README for dependency installation, release asset verification, and deployment details.

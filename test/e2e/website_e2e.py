@@ -101,16 +101,21 @@ class WebsiteTests(unittest.TestCase):
     def test_download_integrity(self):
         with urlopen(BASE_URL + '/release.json', timeout=30) as response:
             release = json.load(response)
-        for kind in ['exe', 'msi']:
+        kinds = ['exe', 'msi', 'zip'] if 'zip' in release else ['exe', 'msi']
+        for kind in kinds:
             asset = release[kind]
-            with urlopen(BASE_URL + '/downloads/' + asset['name'], timeout=60) as response:
+            path = '/downloads/' + asset['name']
+            if 'zip' in release:
+                path += '?v=' + asset['sha256']
+            expect(self.page.locator(f'a[download][href="{path}"]').first).to_be_visible()
+            with urlopen(BASE_URL + path, timeout=60) as response:
                 body = response.read()
             self.assertEqual(len(body), asset['size'])
             self.assertEqual(hashlib.sha256(body).hexdigest(), asset['sha256'])
         with urlopen(BASE_URL + '/downloads/SHA256SUMS.txt', timeout=30) as response:
             checksums = response.read().decode()
-        self.assertIn(release['exe']['sha256'], checksums)
-        self.assertIn(release['msi']['sha256'], checksums)
+        for kind in kinds:
+            self.assertIn(release[kind]['sha256'], checksums)
 
     def test_without_javascript(self):
         context = self.browser.new_context(java_script_enabled=False)
@@ -118,7 +123,7 @@ class WebsiteTests(unittest.TestCase):
         page = context.new_page()
         page.goto(BASE_URL)
         expect(page.get_by_role('heading', level=1)).to_be_visible()
-        self.assertEqual(page.locator('a[download][href$=".exe"]').count(), 2)
+        self.assertEqual(page.locator('a[download][href*=".exe"]').count(), 2)
         page.locator('.faq-list summary').first.click()
         expect(page.locator('.faq-list details').first).to_have_attribute('open', '')
 
