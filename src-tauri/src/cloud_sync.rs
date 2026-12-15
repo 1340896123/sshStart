@@ -1,6 +1,6 @@
 use crate::crypto::{
     cloud_key_file_path, decrypt_cloud_json, decrypt_with_passphrase, encrypt_cloud_json,
-    encrypt_with_passphrase, ensure_cloud_key, sshstar_directory,
+    encrypt_with_passphrase, ensure_cloud_key, sshstar_directory, verify_cloud_key,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use reqwest::blocking::Client;
@@ -128,6 +128,8 @@ pub struct KeySyncResult {
     pub files: Vec<KeyFileInfo>,
     pub updated_at: u64,
     pub path_updates: Vec<ServerKeyPathUpdate>,
+    pub restored_count: usize,
+    pub missing_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,14 +172,14 @@ struct KeyBundle {
     server_paths: Vec<KeyBundleServerPath>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct KeyBundleFile {
     name: String,
     content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct KeyBundleServerPath {
     server_id: String,
@@ -209,7 +211,6 @@ struct KeyInventory {
 
 struct PreparedKeyBundle {
     bundle: KeyBundle,
-    path_updates: Vec<ServerKeyPathUpdate>,
     managed_copies: Vec<(String, Vec<u8>)>,
 }
 
@@ -775,7 +776,9 @@ fn collect_key_inventory_in(
         let source_path = directory.join(&info.name);
         let canonical = fs::canonicalize(&source_path)
             .map_err(|error| format!("解析密钥文件 {} 路径失败: {error}", info.name))?;
-        used_names.insert(info.name.to_lowercase());
+        if !used_names.insert(info.name.to_lowercase()) {
+            return Err(format!("本机存在仅大小写不同的密钥文件：{}", info.name));
+        }
         files.push(KeyInventoryFile {
             info,
             source_path,
@@ -785,6 +788,9 @@ fn collect_key_inventory_in(
     }
 
     let mut path_updates = Vec::new();
+    let storage_key = fs::canonicalize(directory.join(LOCAL_STORAGE_KEY_FILE))
+        .ok()
+        .map(|path| path_identity(&path));
     for reference in server_key_references(servers) {
         let metadata = match fs::metadata(&reference.source_path) {
             Ok(metadata) if metadata.is_file() => metadata,
@@ -796,6 +802,8 @@ fn collect_key_inventory_in(
                 ));
             }
             Ok(_) => continue,
+            // A new device may already have the server profile but not its private key.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) if strict_references => {
                 return Err(format!(
                     "无法读取{} {}：{error}",
@@ -817,6 +825,12 @@ fn collect_key_inventory_in(
             Err(_) => continue,
         };
         let source_identity = path_identity(&canonical);
+        if storage_key.as_ref() == Some(&source_identity) {
+            if strict_references {
+                return Err("设备本地存储密钥 sync.key 不能作为服务器私钥同步".to_string());
+            }
+            continue;
+        }
         let name = if let Some(file) = files
             .iter()
             .find(|file| file.source_identity == source_identity)
@@ -914,54 +928,70 @@ fn build_key_bundle(servers: &[ServerKeyProfile]) -> Result<PreparedKeyBundle, S
             files: bundle_files,
             server_paths,
         },
-        path_updates,
         managed_copies,
     })
 }
 
-fn persist_managed_key_copies(files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    if files.is_empty() {
-        return Ok(());
+fn write_new_key(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    let directory = sshstar_directory()?;
-    fs::create_dir_all(&directory).map_err(|error| format!("创建本地密钥目录失败: {error}"))?;
-    for (name, _) in files {
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("创建密钥文件 {} 失败: {error}", path.display()))?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(format!("写入密钥文件 {} 失败: {error}", path.display()));
+    }
+    Ok(())
+}
+
+fn persist_synced_keys(
+    directory: &Path,
+    local: &KeyBundle,
+    files: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    // Only the account's cloud.key can replace an existing file. Install it last.
+    let mut replacement = None;
+    for (name, bytes) in files {
+        if !is_key_file_name(name) || name.eq_ignore_ascii_case(LOCAL_STORAGE_KEY_FILE) {
+            return Err(format!("拒绝写入密钥文件：{name}"));
+        }
         let destination = directory.join(name);
-        match fs::symlink_metadata(&destination) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!("拒绝覆盖符号链接密钥文件：{name}"));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("检查服务器私钥 {name} 失败: {error}")),
+        if name == CLOUD_SYNC_KEY_FILE {
+            replacement = Some(bytes);
+        } else {
+            write_new_key(&destination, bytes)?;
         }
     }
-    let mut staged = Vec::with_capacity(files.len());
-    for (index, (name, bytes)) in files.iter().enumerate() {
-        let destination = directory.join(name);
-        let temporary = directory.join(format!(
-            ".sshstar-key-import-{}-{index}.tmp",
-            uuid::Uuid::new_v4()
-        ));
-        if let Err(error) = fs::write(&temporary, bytes) {
-            for (path, _) in &staged {
-                let _ = fs::remove_file(path);
-            }
-            return Err(format!("暂存服务器私钥 {name} 失败: {error}"));
+    if let Some(bytes) = replacement {
+        let destination = directory.join(CLOUD_SYNC_KEY_FILE);
+        let metadata = fs::symlink_metadata(&destination)
+            .map_err(|error| format!("检查本机 cloud.key 失败: {error}"))?;
+        if !metadata.is_file() {
+            return Err("拒绝替换非普通文件 cloud.key".to_string());
         }
-        staged.push((temporary, destination));
-    }
-    for (index, (temporary, destination)) in staged.iter().enumerate() {
-        if let Err(error) = fs::copy(temporary, destination) {
-            for (path, _) in staged.iter().skip(index) {
-                let _ = fs::remove_file(path);
-            }
-            return Err(format!(
-                "保存服务器私钥 {} 失败: {error}",
-                destination.display()
-            ));
+        let previous = fs::read(&destination)
+            .map_err(|error| format!("读取本机 cloud.key 失败: {error}"))?;
+        if local.cloud_key()?.content != BASE64_STANDARD.encode(&previous) {
+            return Err("同步期间本机 cloud.key 已变化，请重新同步".to_string());
         }
-        let _ = fs::remove_file(temporary);
+        // The previous key may belong to another account. Never sync its backup.
+        let id = uuid::Uuid::new_v4();
+        let backup = directory.join(format!("cloud.key.{id}.bak"));
+        let temporary = directory.join(format!(".cloud.key.{id}.tmp"));
+        write_new_key(&backup, &previous)?;
+        write_new_key(&temporary, bytes)?;
+        if let Err(error) = fs::rename(&temporary, &destination) {
+            let _ = fs::remove_file(temporary);
+            return Err(format!("恢复 cloud.key 失败: {error}"));
+        }
     }
     Ok(())
 }
@@ -1065,7 +1095,7 @@ fn restored_key_path_updates(
         let file_name = bindings
             .get(&binding_key)
             .copied()
-            .filter(|name| available_files.contains_key(&name.to_lowercase()))
+            .and_then(|name| available_files.get(&name.to_lowercase()).copied())
             .or(current_name)
             .or_else(|| available_files.get(&generated_name.to_lowercase()).copied());
         let Some(file_name) = file_name else {
@@ -1080,120 +1110,60 @@ fn restored_key_path_updates(
     updates
 }
 
-fn restore_key_bundle(
-    bundle: &KeyBundle,
-    files: Vec<(String, Vec<u8>)>,
-    overwrite: bool,
-    servers: &[ServerKeyProfile],
-) -> Result<KeySyncResult, String> {
-    let directory = sshstar_directory()?;
-    fs::create_dir_all(&directory).map_err(|error| format!("创建本地密钥目录失败: {error}"))?;
-    let mut conflicts = Vec::new();
-    for (name, _) in &files {
-        let destination = directory.join(name);
-        match fs::symlink_metadata(&destination) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!("拒绝覆盖符号链接密钥文件：{name}"));
-            }
-            Ok(_) => conflicts.push(name.clone()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("检查本地密钥文件 {name} 失败: {error}")),
-        }
-    }
-    if !overwrite && !conflicts.is_empty() {
-        return Err(format!("以下本地密钥已存在：{}", conflicts.join("、")));
+impl KeyBundle {
+    fn cloud_key(&self) -> Result<&KeyBundleFile, String> {
+        self.files
+            .iter()
+            .find(|file| file.name == CLOUD_SYNC_KEY_FILE)
+            .ok_or_else(|| "密钥备份缺少 cloud.key".to_string())
     }
 
-    let mut staged = Vec::with_capacity(files.len());
-    for (index, (name, bytes)) in files.iter().enumerate() {
-        let temporary = directory.join(format!(
-            ".sshstar-key-restore-{}-{index}.tmp",
-            uuid::Uuid::new_v4()
-        ));
-        if let Err(error) = fs::write(&temporary, bytes) {
-            for (path, _) in &staged {
-                let _ = fs::remove_file(path);
-            }
-            return Err(format!("暂存密钥文件 {name} 失败: {error}"));
-        }
-        staged.push((temporary, directory.join(name)));
+    fn same_contents(&self, other: &Self) -> bool {
+        self.files.len() == other.files.len()
+            && self.server_paths.len() == other.server_paths.len()
+            && self.files.iter().all(|file| other.files.contains(file))
+            && self
+                .server_paths
+                .iter()
+                .all(|path| other.server_paths.contains(path))
     }
-    for (index, (temporary, destination)) in staged.iter().enumerate() {
-        if let Err(error) = fs::copy(temporary, destination) {
-            for (path, _) in staged.iter().skip(index) {
-                let _ = fs::remove_file(path);
-            }
-            return Err(format!(
-                "恢复密钥文件 {} 失败: {error}",
-                destination.display()
-            ));
-        }
-        let _ = fs::remove_file(temporary);
-    }
-
-    Ok(KeySyncResult {
-        files: files
-            .into_iter()
-            .map(|(name, bytes)| KeyFileInfo {
-                name,
-                size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            })
-            .collect(),
-        updated_at: bundle.created_at,
-        path_updates: restored_key_path_updates(bundle, servers, &directory),
-    })
 }
 
-fn merge_key_bundles(local: &KeyBundle, remote: Option<KeyBundle>) -> Result<KeyBundle, String> {
+fn merge_key_bundles(local: &KeyBundle, remote: Option<&KeyBundle>) -> Result<KeyBundle, String> {
+    let mut bundle = local.clone();
     let Some(remote) = remote else {
-        return Ok(KeyBundle {
-            version: local.version,
-            created_at: local.created_at,
-            files: local.files.clone(),
-            server_paths: local.server_paths.clone(),
-        });
+        return Ok(bundle);
     };
-    let local_cloud_key = local
-        .files
-        .iter()
-        .find(|file| file.name.eq_ignore_ascii_case(CLOUD_SYNC_KEY_FILE));
-    let remote_cloud_key = remote
-        .files
-        .iter()
-        .find(|file| file.name.eq_ignore_ascii_case(CLOUD_SYNC_KEY_FILE));
-    if let (Some(local_key), Some(remote_key)) = (local_cloud_key, remote_cloud_key) {
-        if local_key.content != remote_key.content {
-            return Err(
-                "本机云端同步密钥与账号备份不一致，请先下载并恢复密钥，再重新上传".to_string(),
-            );
+    // Only a decrypted account backup can supply the key for its application snapshot.
+    for file in &remote.files {
+        let name = file.name.to_lowercase();
+        match bundle
+            .files
+            .iter_mut()
+            .find(|entry| entry.name.to_lowercase() == name)
+        {
+            None => bundle.files.push(file.clone()),
+            Some(entry) if *entry == *file => {}
+            Some(entry) if entry.name == CLOUD_SYNC_KEY_FILE && file.name == CLOUD_SYNC_KEY_FILE => {
+                entry.content.clone_from(&file.content);
+            }
+            Some(_) => {
+                return Err(format!(
+                    "本机与云端的密钥文件 {} 存在同名冲突，请先重命名本机文件再同步。两端文件均未覆盖。",
+                    file.name
+                ));
+            }
         }
     }
-    let remote_created_at = remote.created_at;
-    let mut files = remote
-        .files
-        .into_iter()
-        .map(|file| (file.name.to_lowercase(), file))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    for file in &local.files {
-        files.insert(file.name.to_lowercase(), file.clone());
+    for path in &remote.server_paths {
+        if !bundle.server_paths.iter().any(|local_path| {
+            local_path.server_id.to_lowercase() == path.server_id.to_lowercase()
+                && local_path.jump_host == path.jump_host
+        }) {
+            bundle.server_paths.push(path.clone());
+        }
     }
-    let mut server_paths = remote
-        .server_paths
-        .into_iter()
-        .map(|path| ((path.server_id.to_lowercase(), path.jump_host), path))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    for path in &local.server_paths {
-        server_paths.insert(
-            (path.server_id.to_lowercase(), path.jump_host),
-            path.clone(),
-        );
-    }
-    Ok(KeyBundle {
-        version: 1,
-        created_at: local.created_at.max(remote_created_at),
-        files: files.into_values().collect(),
-        server_paths: server_paths.into_values().collect(),
-    })
+    Ok(bundle)
 }
 
 fn key_bundle_file_infos(bundle: &KeyBundle) -> Result<Vec<KeyFileInfo>, String> {
@@ -1993,259 +1963,166 @@ pub fn sync_list_key_files(servers: Vec<ServerKeyProfile>) -> Result<Vec<KeyFile
     list_local_key_files_sync(&servers)
 }
 
-fn upload_keys(
+fn verify_account_key(
+    client: &Client,
+    session: &mut SyncSession,
+    key: &KeyBundleFile,
+) -> Result<(), String> {
+    let bytes = BASE64_STANDARD
+        .decode(&key.content)
+        .map_err(|error| format!("解析 cloud.key 失败: {error}"))?;
+    let url = format!("{}/sync/data", session.endpoint);
+    let response = authenticated_request(client, session, |token| {
+        client.get(&url).bearer_auth(token)
+    })?;
+    if response.status().as_u16() == 404 {
+        return verify_cloud_key(&bytes, None);
+    }
+    if !response.status().is_success() {
+        return Err(sync_response_error(response, session));
+    }
+    let payload = response
+        .json::<Value>()
+        .map_err(|error| format!("解析同步数据响应失败: {error}"))?;
+    let ciphertext = payload
+        .get("ciphertext")
+        .or_else(|| payload.get("data"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "同步服务没有返回密文".to_string())?;
+    verify_cloud_key(&bytes, Some(ciphertext))
+}
+
+fn sync_key_files(
     app: AppHandle,
     operation_id: String,
     endpoint: String,
     passphrase: String,
     servers: Vec<ServerKeyProfile>,
 ) -> Result<KeySyncResult, String> {
-    emit_progress(
-        &app,
-        &operation_id,
-        "keys-upload",
-        "running",
-        "collecting",
-        14,
-        "正在整理本地密钥文件",
-    );
+    let progress = |phase: &str, percent: u8, message: &str| {
+        emit_progress(
+            &app, &operation_id, "keys-sync", "running", phase, percent, message,
+        );
+    };
+    progress("collecting", 12, "正在整理本地密钥文件");
     let mut session = require_session(&endpoint)?;
     let prepared = build_key_bundle(&servers)?;
-    persist_managed_key_copies(&prepared.managed_copies)?;
+    let local = &prepared.bundle;
     let client = request_client()?;
-    let mut merged_bundle = None;
-    for attempt in 0..4 {
-        emit_progress(
-            &app,
-            &operation_id,
-            "keys-upload",
-            "running",
-            "merging",
-            28,
-            "正在合并其他设备的密钥备份",
-        );
-        let remote_response = authenticated_request(&client, &mut session, |token| {
-            client
-                .get(format!("{endpoint}/sync/keys"))
-                .bearer_auth(token)
+    let directory = sshstar_directory()?;
+    for _ in 0..4 {
+        progress("downloading", 26, "正在读取云端密钥");
+        let response = authenticated_request(&client, &mut session, |token| {
+            client.get(format!("{endpoint}/sync/keys")).bearer_auth(token)
         })?;
-        let (remote_bundle, expected_updated_at) = if remote_response.status().as_u16() == 404 {
-            (None, None)
-        } else if remote_response.status().is_success() {
-            let payload = remote_response
+        let (remote, mut downloads, expected_updated_at) = if response.status().as_u16() == 404 {
+            (None, Vec::new(), None)
+        } else if response.status().is_success() {
+            let payload = response
                 .json::<Value>()
                 .map_err(|error| format!("解析云端密钥备份失败: {error}"))?;
             let ciphertext = payload
                 .get("ciphertext")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "同步服务没有返回密钥备份密文".to_string())?;
+            let version = payload
+                .get("updatedAt")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "同步服务没有返回密钥备份版本".to_string())?;
+            progress("decrypting", 40, "正在解密并校验密钥");
             let plaintext = decrypt_with_passphrase(ciphertext, &passphrase)?;
-            let (bundle, _) = decode_key_bundle(&plaintext)?;
-            (
-                Some(bundle),
-                payload.get("updatedAt").and_then(Value::as_u64),
-            )
+            let (bundle, files) = decode_key_bundle(&plaintext)?;
+            (Some(bundle), files, Some(version))
         } else {
-            return Err(sync_response_error(remote_response, &session));
-        };
-        let bundle = merge_key_bundles(&prepared.bundle, remote_bundle)?;
-        key_bundle_file_infos(&bundle)?;
-        emit_progress(
-            &app,
-            &operation_id,
-            "keys-upload",
-            "running",
-            "encrypting",
-            48,
-            "正在加密密钥备份",
-        );
-        let plaintext =
-            serde_json::to_vec(&bundle).map_err(|error| format!("序列化密钥备份失败: {error}"))?;
-        let ciphertext = encrypt_with_passphrase(&plaintext, &passphrase)?;
-        emit_progress(
-            &app,
-            &operation_id,
-            "keys-upload",
-            "running",
-            "uploading",
-            72,
-            "正在上传密钥备份",
-        );
-        let response = authenticated_request(&client, &mut session, |token| {
-            client
-                .put(format!("{endpoint}/sync/keys"))
-                .bearer_auth(token)
-                .json(&json!({
-                    "ciphertext": ciphertext,
-                    "updatedAt": bundle.created_at,
-                    "expectedUpdatedAt": expected_updated_at,
-                }))
-        })?;
-        if response.status().as_u16() == 409 && attempt < 3 {
-            continue;
-        }
-        if !response.status().is_success() {
             return Err(sync_response_error(response, &session));
+        };
+
+        let mut bundle = merge_key_bundles(local, remote.as_ref())?;
+        let files = key_bundle_file_infos(&bundle)?;
+        let local_key = local.cloud_key()?;
+        if remote.as_ref().and_then(|backup| backup.cloud_key().ok()) != Some(local_key) {
+            // Also check the first backup: another device may have already uploaded data.
+            verify_account_key(&client, &mut session, bundle.cloud_key()?)?;
         }
-        merged_bundle = Some(bundle);
-        break;
-    }
-    let merged_bundle =
-        merged_bundle.ok_or_else(|| "云端密钥备份持续被其他设备更新，请稍后重试".to_string())?;
-    let result = KeySyncResult {
-        files: key_bundle_file_infos(&merged_bundle)?,
-        updated_at: merged_bundle.created_at,
-        path_updates: prepared.path_updates,
-    };
-    update_key_sync_state(
-        &session,
-        KeySyncRecord {
-            direction: "upload".to_string(),
-            completed_at: unix_timestamp(),
-            updated_at: result.updated_at,
-            file_count: result.files.len(),
-            total_bytes: result.files.iter().map(|file| file.size).sum(),
-        },
-    )?;
-    emit_progress(
-        &app,
-        &operation_id,
-        "keys-upload",
-        "success",
-        "completed",
-        100,
-        "密钥备份已同步",
-    );
-    Ok(result)
-}
+        let replacing_cloud_key = bundle.cloud_key()? != local_key;
+        downloads.retain(|(name, _)| {
+            (name == CLOUD_SYNC_KEY_FILE && replacing_cloud_key)
+                || !local.files.iter().any(|file| file.name == *name)
+        });
+        let restored_count = downloads.len();
+        let needs_upload = !remote
+            .as_ref()
+            .is_some_and(|backup| bundle.same_contents(backup));
+        if needs_upload {
+            bundle.created_at =
+                unix_timestamp().max(expected_updated_at.unwrap_or(0).saturating_add(1));
+            progress("encrypting", 55, "正在加密合并后的密钥");
+            let plaintext = serde_json::to_vec(&bundle)
+                .map_err(|error| format!("序列化密钥备份失败: {error}"))?;
+            let ciphertext = encrypt_with_passphrase(&plaintext, &passphrase)?;
+            progress("uploading", 72, "正在上传加密后的密钥");
+            let response = authenticated_request(&client, &mut session, |token| {
+                client
+                    .put(format!("{endpoint}/sync/keys"))
+                    .bearer_auth(token)
+                    .json(&json!({
+                        "ciphertext": ciphertext,
+                        "updatedAt": bundle.created_at,
+                        "expectedUpdatedAt": expected_updated_at,
+                    }))
+            })?;
+            if response.status().as_u16() == 409 {
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(sync_response_error(response, &session));
+            }
+        } else if let Some(version) = expected_updated_at {
+            bundle.created_at = version;
+        }
 
-#[tauri::command]
-pub async fn sync_upload_keys(
-    app: AppHandle,
-    endpoint: String,
-    passphrase: String,
-    servers: Vec<ServerKeyProfile>,
-    operation_id: String,
-) -> Result<KeySyncResult, String> {
-    let endpoint = normalize_endpoint(&endpoint)?;
-    validate_key_passphrase(&passphrase)?;
-    let operation_id_for_task = operation_id.clone();
-    let app_for_task = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        upload_keys(
-            app_for_task,
-            operation_id_for_task,
-            endpoint,
-            passphrase,
-            servers,
-        )
-    })
-    .await
-    .map_err(|error| format!("上传密钥备份任务失败: {error}"))?;
-    if let Err(error) = &result {
+        progress("restoring", 90, "正在保存本机缺少的密钥");
+        downloads.extend(prepared.managed_copies);
+        persist_synced_keys(&directory, local, &downloads)?;
+        let path_updates = restored_key_path_updates(&bundle, &servers, &directory);
+        let missing_count = server_key_references(&servers)
+            .len()
+            .saturating_sub(path_updates.len());
+        update_key_sync_state(
+            &session,
+            KeySyncRecord {
+                direction: "sync".to_string(),
+                completed_at: unix_timestamp(),
+                updated_at: bundle.created_at,
+                file_count: files.len(),
+                total_bytes: files.iter().map(|file| file.size).sum(),
+            },
+        )?;
         emit_progress(
             &app,
             &operation_id,
-            "keys-upload",
-            "error",
-            "failed",
-            0,
-            error,
+            "keys-sync",
+            "success",
+            "completed",
+            100,
+            "密钥已同步",
         );
+        return Ok(KeySyncResult {
+            files,
+            updated_at: bundle.created_at,
+            path_updates,
+            restored_count,
+            missing_count,
+        });
     }
-    result
-}
-
-fn download_keys(
-    app: AppHandle,
-    operation_id: String,
-    endpoint: String,
-    passphrase: String,
-    overwrite: bool,
-    servers: Vec<ServerKeyProfile>,
-) -> Result<KeySyncResult, String> {
-    emit_progress(
-        &app,
-        &operation_id,
-        "keys-download",
-        "running",
-        "downloading",
-        24,
-        "正在下载密钥备份",
-    );
-    let mut session = require_session(&endpoint)?;
-    let client = request_client()?;
-    let response = authenticated_request(&client, &mut session, |token| {
-        client
-            .get(format!("{endpoint}/sync/keys"))
-            .bearer_auth(token)
-    })?;
-    if response.status().as_u16() == 404 {
-        return Err("当前账号还没有上传密钥备份".to_string());
-    }
-    if !response.status().is_success() {
-        return Err(sync_response_error(response, &session));
-    }
-    let payload = response
-        .json::<Value>()
-        .map_err(|error| format!("解析密钥备份响应失败: {error}"))?;
-    let ciphertext = payload
-        .get("ciphertext")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "同步服务没有返回密钥备份密文".to_string())?;
-    let server_updated_at = payload.get("updatedAt").and_then(Value::as_u64);
-    emit_progress(
-        &app,
-        &operation_id,
-        "keys-download",
-        "running",
-        "decrypting",
-        58,
-        "正在解密密钥备份",
-    );
-    let plaintext = decrypt_with_passphrase(ciphertext, &passphrase)?;
-    let (bundle, files) = decode_key_bundle(&plaintext)?;
-    emit_progress(
-        &app,
-        &operation_id,
-        "keys-download",
-        "running",
-        "restoring",
-        82,
-        "正在恢复密钥文件",
-    );
-    let mut result = restore_key_bundle(&bundle, files, overwrite, &servers)?;
-    if let Some(updated_at) = server_updated_at {
-        result.updated_at = updated_at;
-    }
-    update_key_sync_state(
-        &session,
-        KeySyncRecord {
-            direction: "download".to_string(),
-            completed_at: unix_timestamp(),
-            updated_at: result.updated_at,
-            file_count: result.files.len(),
-            total_bytes: result.files.iter().map(|file| file.size).sum(),
-        },
-    )?;
-    emit_progress(
-        &app,
-        &operation_id,
-        "keys-download",
-        "success",
-        "completed",
-        100,
-        "密钥备份已恢复",
-    );
-    Ok(result)
+    Err("云端密钥持续被其他设备更新，请稍后重试".to_string())
 }
 
 #[tauri::command]
-pub async fn sync_download_keys(
+pub async fn sync_keys(
     app: AppHandle,
     endpoint: String,
     passphrase: String,
-    overwrite: bool,
     servers: Vec<ServerKeyProfile>,
     operation_id: String,
 ) -> Result<KeySyncResult, String> {
@@ -2254,22 +2131,21 @@ pub async fn sync_download_keys(
     let operation_id_for_task = operation_id.clone();
     let app_for_task = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        download_keys(
+        sync_key_files(
             app_for_task,
             operation_id_for_task,
             endpoint,
             passphrase,
-            overwrite,
             servers,
         )
     })
     .await
-    .map_err(|error| format!("下载密钥备份任务失败: {error}"))?;
+    .map_err(|error| format!("密钥同步任务失败: {error}"))?;
     if let Err(error) = &result {
         emit_progress(
             &app,
             &operation_id,
-            "keys-download",
+            "keys-sync",
             "error",
             "failed",
             0,
@@ -2931,26 +2807,72 @@ mod tests {
     }
 
     #[test]
-    fn key_upload_rejects_a_different_account_cloud_key() {
-        let local = super::KeyBundle {
-            version: 1,
-            created_at: 2,
-            files: vec![super::KeyBundleFile {
-                name: "cloud.key".to_string(),
-                content: "bG9jYWw=".to_string(),
-            }],
-            server_paths: Vec::new(),
-        };
-        let remote = super::KeyBundle {
+    fn key_sync_merges_both_directions_and_keeps_the_account_key() {
+        let bundle = |files: &[(&str, &str)], name: &str| super::KeyBundle {
             version: 1,
             created_at: 1,
-            files: vec![super::KeyBundleFile {
-                name: "cloud.key".to_string(),
-                content: "cmVtb3Rl".to_string(),
+            files: files
+                .iter()
+                .map(|(name, content)| super::KeyBundleFile {
+                    name: name.to_string(),
+                    content: content.to_string(),
+                })
+                .collect(),
+            server_paths: vec![super::KeyBundleServerPath {
+                server_id: name.to_string(),
+                jump_host: false,
+                file_name: name.to_string(),
             }],
-            server_paths: Vec::new(),
         };
-        assert!(super::merge_key_bundles(&local, Some(remote)).is_err());
+        let local = bundle(&[("cloud.key", "bG9jYWw="), ("a.key", "YQ==")], "a.key");
+        let remote = bundle(&[("cloud.key", "cmVtb3Rl"), ("b.key", "Yg==")], "b.key");
+        let first = super::merge_key_bundles(&local, None).unwrap();
+        assert!(first.same_contents(&local));
+        let merged = super::merge_key_bundles(&local, Some(&remote)).unwrap();
+        assert_eq!(merged.cloud_key().unwrap(), remote.cloud_key().unwrap());
+        assert_eq!(merged.files.len(), 3);
+        assert_eq!(merged.server_paths.len(), 2);
+        assert!(!merged.same_contents(&remote));
+        let repeated = super::merge_key_bundles(&local, Some(&merged)).unwrap();
+        assert!(repeated.same_contents(&merged));
+
+        let conflict = bundle(&[("A.key", "Yg==")], "A.key");
+        assert!(super::merge_key_bundles(&local, Some(&conflict)).is_err());
+    }
+
+    #[test]
+    fn key_sync_only_installs_new_keys_and_keeps_local_storage_untouched() {
+        let directory = std::env::temp_dir().join(format!("sshstar-keys-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("sync.key"), b"device").unwrap();
+        std::fs::write(directory.join("cloud.key"), b"local").unwrap();
+        let raw = serde_json::to_vec(&json!({
+            "version": 1,
+            "createdAt": 1,
+            "files": [{ "name": "cloud.key", "content": "bG9jYWw=" }]
+        }))
+        .unwrap();
+        let (local, _) = super::decode_key_bundle(&raw).unwrap();
+        let keys = vec![
+            ("ssh.key".to_string(), b"private".to_vec()),
+            ("cloud.key".to_string(), b"account".to_vec()),
+        ];
+        super::persist_synced_keys(&directory, &local, &keys).unwrap();
+        assert_eq!(std::fs::read(directory.join("sync.key")).unwrap(), b"device");
+        assert_eq!(std::fs::read(directory.join("cloud.key")).unwrap(), b"account");
+        assert_eq!(std::fs::read(directory.join("ssh.key")).unwrap(), b"private");
+        assert_eq!(super::list_sshstar_key_files(&directory).unwrap().len(), 3);
+        let backup = std::fs::read_dir(&directory)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "bak"))
+            .unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), b"local");
+        let conflict = vec![("ssh.key".to_string(), b"new".to_vec())];
+        assert!(super::persist_synced_keys(&directory, &local, &conflict).is_err());
+        assert_eq!(std::fs::read(directory.join("ssh.key")).unwrap(), b"private");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

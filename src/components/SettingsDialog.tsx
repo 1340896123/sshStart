@@ -22,7 +22,6 @@ import {
   SlidersHorizontal,
   SquareTerminal,
   Trash2,
-  Upload,
   UserPlus,
   Wrench,
   X,
@@ -30,12 +29,11 @@ import {
 import { isTauri } from "../lib";
 import {
   clearCloudSyncData,
-  downloadCloudSyncKeys,
   listCloudSyncKeyFiles,
   loginCloudSync,
   logoutCloudSync,
   registerCloudSync,
-  uploadCloudSyncKeys,
+  syncCloudKeys,
   type CloudDataScope,
   type CloudSyncContentSummary,
   type CloudSyncProgress,
@@ -113,9 +111,8 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
   const [cloudClearNotice, setCloudClearNotice] = useState("");
   const [keyFiles, setKeyFiles] = useState<KeyFileInfo[]>([]);
   const [keyPassphrase, setKeyPassphrase] = useState("");
-  const [keyPassphraseConfirmation, setKeyPassphraseConfirmation] = useState("");
   const [keyPassphraseVisible, setKeyPassphraseVisible] = useState(false);
-  const [keySyncAction, setKeySyncAction] = useState<"refresh" | "upload" | "download">();
+  const [keySyncAction, setKeySyncAction] = useState<"refresh" | "sync">();
   const [keySyncNotice, setKeySyncNotice] = useState("");
   const [activeSection, setActiveSection] = useState<SettingsSection>("model");
   const [navSearch, setNavSearch] = useState("");
@@ -133,7 +130,7 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
     setValue((current) => ({ ...current, cloudSync: { ...current.cloudSync, endpoint } }));
     setSyncPassword("");
     setKeyPassphrase("");
-    setKeyPassphraseConfirmation("");
+    setKeyPassphraseVisible(false);
     setKeySyncNotice("");
     setCloudClearNotice("");
     setError("");
@@ -162,7 +159,7 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
     try {
       await logoutCloudSync();
       setKeyPassphrase("");
-      setKeyPassphraseConfirmation("");
+      setKeyPassphraseVisible(false);
       setKeySyncNotice("");
       const nextValue = normalizeAiConfig({ ...value, cloudSync: { ...value.cloudSync, enabled: false } });
       await onSave(nextValue);
@@ -250,30 +247,35 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
     }
   };
 
-  const uploadKeys = async () => {
+  const syncKeys = async () => {
+    setKeySyncNotice("");
     if (!syncStatus?.authenticated) {
       setError("请先登录同步账号");
       return;
     }
-    if (keyPassphrase.length < 8) {
-      setError("密钥同步口令至少需要 8 位");
+    const length = Array.from(keyPassphrase).length;
+    if (length < 8 || length > 256) {
+      setError("加密口令需为 8–256 位");
       return;
     }
-    if (keyPassphrase !== keyPassphraseConfirmation) {
-      setError("两次输入的密钥同步口令不一致");
-      return;
-    }
-    setKeySyncAction("upload");
+    setKeySyncAction("sync");
     setError("");
     setCloudClearNotice("");
-    setKeySyncNotice("");
     try {
-      const result = await uploadCloudSyncKeys(value.cloudSync.endpoint, keyPassphrase, servers, `keys-upload-${crypto.randomUUID()}`);
-      await onManageServerKeyPaths(result.pathUpdates);
-      setKeyFiles(result.files);
-      setKeySyncNotice(`已加密上传 ${result.files.length} 个密钥文件，并托管服务器列表中的私钥；服务器仅保存密文。`);
+      const result = await syncCloudKeys(value.cloudSync.endpoint, keyPassphrase, servers, `keys-sync-${crypto.randomUUID()}`);
       setKeyPassphrase("");
-      setKeyPassphraseConfirmation("");
+      setKeyPassphraseVisible(false);
+      setKeyFiles(result.files);
+      await onManageServerKeyPaths(result.pathUpdates);
+      const missing = result.missingCount > 0 ? `有 ${result.missingCount} 处私钥引用在两端均未找到对应文件，请检查路径。` : "";
+      setKeySyncNotice(`已同步 ${result.files.length} 个密钥文件。${missing}`);
+      if (result.restoredCount > 0) {
+        try {
+          await onSyncNow(value.cloudSync.endpoint);
+        } catch (reason) {
+          setError(`密钥已同步，但应用数据同步失败：${reason instanceof Error ? reason.message : String(reason)}`);
+        }
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -290,38 +292,6 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
-      setKeySyncAction(undefined);
-    }
-  };
-
-  const downloadKeys = async () => {
-    if (!syncStatus?.authenticated) {
-      setError("请先登录同步账号");
-      return;
-    }
-    if (keyPassphrase.length < 8) {
-      setError("请输入上传备份时使用的密钥同步口令");
-      return;
-    }
-    const overwrite = keyFiles.length > 0;
-    if (overwrite && !window.confirm("下载会覆盖备份中同名的本地 *.key 文件。确定继续吗？")) {
-      return;
-    }
-    setKeySyncAction("download");
-    setError("");
-    setKeySyncNotice("");
-    try {
-      const result = await downloadCloudSyncKeys(value.cloudSync.endpoint, keyPassphrase, overwrite, servers, `keys-download-${crypto.randomUUID()}`);
-      setKeyFiles(result.files);
-      await onManageServerKeyPaths(result.pathUpdates);
-      await onSyncNow(value.cloudSync.endpoint);
-      setKeySyncNotice(`已解密恢复 ${result.files.length} 个密钥文件，并重新拉取应用数据。`);
-      setKeyPassphrase("");
-      setKeyPassphraseConfirmation("");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      await refreshSyncStatus();
       setKeySyncAction(undefined);
     }
   };
@@ -346,11 +316,9 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
           : "等待首次同步";
   const syncActivityOperation = cloudSyncActivity?.operation === "pull"
     ? "应用数据下载"
-    : cloudSyncActivity?.operation === "keys-upload"
-      ? "密钥备份上传"
-      : cloudSyncActivity?.operation === "keys-download"
-        ? "密钥备份恢复"
-        : "应用数据上传";
+    : cloudSyncActivity?.operation === "keys-sync"
+      ? "同步密钥"
+      : "应用数据上传";
 
   const triggerSyncNow = async () => {
     setError("");
@@ -414,7 +382,7 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
     <button
       className="sync-clear-button"
       type="button"
-      disabled={!syncStatus?.authenticated || syncOperationRunning || cloudClearBusy || isDirty}
+      disabled={!syncStatus?.authenticated || syncOperationRunning || busy || isDirty}
       onClick={() => void clearCloudData(scope)}
       title={isDirty ? "请先保存当前设置" : `清除云端${label}，不会删除本机数据`}
       aria-label={`清除云端${label}`}
@@ -693,11 +661,11 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
                   <header className="settings-panel-header-with-action">
                     <div><strong>同步概览</strong><small>这里显示最近一次成功同步的范围，不会显示密码、API 密钥或私钥内容</small></div>
                     <span className="sync-overview-actions">
-                      <button className="secondary-button" type="button" disabled={!syncStatus?.authenticated || syncOperationRunning || cloudClearBusy || isDirty} onClick={() => void triggerSyncNow()} title={isDirty ? "请先保存当前设置" : "立即上传当前应用数据"}>
+                      <button className="secondary-button" type="button" disabled={!syncStatus?.authenticated || syncOperationRunning || busy || isDirty} onClick={() => void triggerSyncNow()} title={isDirty ? "请先保存当前设置" : "立即上传当前应用数据"}>
                         {syncOperationRunning && cloudSyncActivity?.operation === "push" ? <RefreshCw className="spinning" size={14} /> : <Cloud size={14} />}
                         立即同步
                       </button>
-                      <button className="danger-button" type="button" disabled={!syncStatus?.authenticated || syncOperationRunning || cloudClearBusy || isDirty} onClick={() => void clearCloudData("all")} title={isDirty ? "请先保存当前设置" : "清空当前账号的全部云端数据，不会删除本机数据"}>
+                      <button className="danger-button" type="button" disabled={!syncStatus?.authenticated || syncOperationRunning || busy || isDirty} onClick={() => void clearCloudData("all")} title={isDirty ? "请先保存当前设置" : "清空当前账号的全部云端数据，不会删除本机数据"}>
                         {cloudClearTarget === "all" ? <RefreshCw className="spinning" size={14} /> : <Trash2 size={14} />}
                         清空所有云端数据
                       </button>
@@ -721,7 +689,7 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
                     <div className="sync-content-row"><span className="sync-content-icon"><FolderTree size={14} /></span><span><strong>服务器分组</strong><small>分组名称与展开状态</small></span><span className="sync-content-actions">{renderSyncCounts(lastDataSync ? `${lastDataSync.content.groupCount} 组` : "—", `${localSyncSummary.groupCount} 组`)}{renderCloudClearButton("groups", "服务器分组")}</span></div>
                     <div className="sync-content-row"><span className="sync-content-icon"><Bot size={14} /></span><span><strong>AI 配置</strong><small>模型、Agent、工具与加密 API 密钥</small></span><span className="sync-content-actions">{renderSyncCounts(lastDataSync ? `${Number(lastDataSync.content.hasAiConfig)} 项` : "—", `${Number(localSyncSummary.hasAiConfig)} 项`)}{renderCloudClearButton("ai-config", "AI 配置")}</span></div>
                     <div className="sync-content-row"><span className="sync-content-icon"><MessageSquare size={14} /></span><span><strong>AI 会话</strong><small>历史对话与当前工作区上下文</small></span><span className="sync-content-actions">{renderSyncCounts(lastDataSync ? `${lastDataSync.content.conversationCount} 条` : "—", `${localSyncSummary.conversationCount} 条`)}{renderCloudClearButton("conversations", "AI 会话")}</span></div>
-                    <div className="sync-content-row sync-content-row-muted"><span className="sync-content-icon"><KeyRound size={14} /></span><span><strong>SSH 私钥文件</strong><small>不随应用快照上传，需在下方单独加密备份</small></span><span className="sync-content-actions">{renderSyncCounts(lastKeySync ? `${lastKeySync.fileCount} 个` : "—", `${keyFiles.length} 个`)}{renderCloudClearButton("keys", "SSH 私钥备份")}</span></div>
+                    <div className="sync-content-row sync-content-row-muted"><span className="sync-content-icon"><KeyRound size={14} /></span><span><strong>SSH 私钥文件</strong><small>在下方输入加密口令，单独同步私钥</small></span><span className="sync-content-actions">{renderSyncCounts(lastKeySync ? `${lastKeySync.fileCount} 个` : "—", `${keyFiles.length} 个`)}{renderCloudClearButton("keys", "SSH 私钥备份")}</span></div>
                   </div>
                 </section>
                 {cloudClearNotice && <div className="settings-note"><Check size={15} /><span>{cloudClearNotice}</span></div>}
@@ -738,7 +706,7 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
                   )}
                 </section>
                 <section className="settings-panel">
-                  <header><strong>密钥文件备份</strong><small>包含 ~/.sshStar/*.key，以及服务器和跳板机配置中引用的私钥；文件名和内容都会被加密</small></header>
+                  <header><strong>密钥文件同步</strong><small>合并本机和云端的密钥文件，包括服务器和跳板机引用的私钥。文件名和内容都会加密</small></header>
                   <div className="settings-config-row">
                     <span className="settings-row-copy"><strong>本地密钥</strong><small>{keyFileSummary}</small></span>
                     <span className="settings-model-control">
@@ -747,23 +715,21 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
                     </span>
                   </div>
                   <label className="settings-config-row">
-                    <span className="settings-row-copy"><strong>加密口令</strong><small>上传时用于加密，下载时必须输入同一口令；不会保存或发送到服务器</small></span>
+                    <span className="settings-row-copy"><strong>加密口令</strong><small>各设备使用相同口令。口令仅在本机使用，不会保存或发送到服务器</small></span>
                     <span className="settings-secret-control">
-                      <input className="settings-input" type={keyPassphraseVisible ? "text" : "password"} autoComplete="new-password" value={keyPassphrase} onChange={(event) => setKeyPassphrase(event.target.value)} placeholder="至少 8 位，请妥善保管" />
+                      <input className="settings-input" type={keyPassphraseVisible ? "text" : "password"} autoComplete="new-password" disabled={keySyncBusy} value={keyPassphrase} onChange={(event) => setKeyPassphrase(event.target.value)} placeholder="8–256 位，请妥善保管" />
                       <button className="settings-secret-toggle" type="button" onClick={() => setKeyPassphraseVisible((current) => !current)} aria-label={keyPassphraseVisible ? "隐藏密钥同步口令" : "显示密钥同步口令"}>{keyPassphraseVisible ? <EyeOff size={14} /> : <Eye size={14} />}</button>
                     </span>
                   </label>
-                  <label className="settings-config-row">
-                    <span className="settings-row-copy"><strong>确认加密口令</strong><small>仅上传备份时校验；下载恢复无需重复输入</small></span>
-                    <input className="settings-input" type={keyPassphraseVisible ? "text" : "password"} autoComplete="new-password" value={keyPassphraseConfirmation} onChange={(event) => setKeyPassphraseConfirmation(event.target.value)} placeholder="再次输入上传口令" />
-                  </label>
                   <div className="settings-action-row">
-                    <button className="secondary-button" type="button" disabled={!syncStatus?.authenticated || keySyncBusy} onClick={() => void uploadKeys()}>{keySyncAction === "upload" ? <RefreshCw className="spinning" size={14} /> : <Upload size={14} />}加密上传全部密钥</button>
-                    <button className="secondary-button" type="button" disabled={!syncStatus?.authenticated || keySyncBusy} onClick={() => void downloadKeys()}>{keySyncAction === "download" ? <RefreshCw className="spinning" size={14} /> : <Download size={14} />}下载并恢复密钥</button>
+                    <button className="secondary-button" type="button" disabled={!syncStatus?.authenticated || busy || syncOperationRunning} onClick={() => void syncKeys()}>
+                      <RefreshCw className={keySyncAction === "sync" ? "spinning" : ""} size={14} />
+                      {keySyncAction === "sync" ? "正在同步密钥…" : "同步密钥"}
+                    </button>
                   </div>
                 </section>
                 {keySyncNotice && <div className="settings-note"><Check size={15} /><span>{keySyncNotice}</span></div>}
-                <div className="settings-note"><KeyRound size={15} /><span>服务器列表中的外部私钥会复制到 ~/.sshStar 并更新为可跨设备恢复的托管路径。密钥备份使用上方自定义口令独立加密；忘记口令时服务器无法帮助恢复。</span></div>
+                <div className="settings-note"><KeyRound size={15} /><span>外部私钥会复制到 ~/.sshStar 并更新引用路径。同步会补齐两端缺少的密钥，恢复云端密钥后会同步应用数据。请妥善保管口令，忘记后无法找回。</span></div>
               </>
             )}
           </div>

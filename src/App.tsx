@@ -308,11 +308,9 @@ export default function App() {
 
   const cloudSyncActivityLabel = cloudSyncActivity?.operation === "pull"
     ? "下载同步"
-    : cloudSyncActivity?.operation === "keys-upload"
-      ? "上传密钥"
-      : cloudSyncActivity?.operation === "keys-download"
-        ? "恢复密钥"
-        : "上传同步";
+    : cloudSyncActivity?.operation === "keys-sync"
+      ? "同步密钥"
+      : "上传同步";
 
   useEffect(() => {
     const workspace = workspaceRef.current;
@@ -614,9 +612,14 @@ export default function App() {
       else current.primary = update.privateKeyPath;
       paths.set(update.serverId, current);
     });
+    const changedIds: string[] = [];
     const nextServers = snapshotRef.current.servers.map((server) => {
       const update = paths.get(server.id);
       if (!update) return server;
+      const primaryChanged = update.primary !== undefined && update.primary !== server.privateKeyPath;
+      const jumpChanged = server.jumpHost && update.jump !== undefined && update.jump !== server.jumpHost.privateKeyPath;
+      if (!primaryChanged && !jumpChanged) return server;
+      changedIds.push(server.id);
       return {
         ...server,
         privateKeyPath: update.primary ?? server.privateKeyPath,
@@ -625,11 +628,12 @@ export default function App() {
           : undefined,
       };
     });
+    if (!changedIds.length) return;
     // Keep an immediate snapshot for callers that synchronize right after this
     // state update, before React has committed the next render.
     snapshotRef.current = { ...snapshotRef.current, servers: nextServers };
     setServers(nextServers);
-    markSyncChange({ serverIds: paths.keys() });
+    markSyncChange({ serverIds: changedIds });
   };
 
   const copyServerInfo = async (server: ServerProfile) => {

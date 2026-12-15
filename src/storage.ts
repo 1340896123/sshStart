@@ -64,14 +64,14 @@ export interface CloudSyncRecord {
 }
 
 export interface CloudKeySyncRecord {
-  direction: "upload" | "download";
+  direction: "upload" | "download" | "sync";
   completedAt: number;
   updatedAt: number;
   fileCount: number;
   totalBytes: number;
 }
 
-export type CloudSyncOperation = "push" | "pull" | "keys-upload" | "keys-download";
+export type CloudSyncOperation = "push" | "pull" | "keys-sync";
 export type CloudSyncProgressStatus = "running" | "success" | "error";
 export type CloudDataScope = "servers" | "groups" | "ai-config" | "conversations" | "keys" | "all";
 
@@ -93,6 +93,8 @@ export interface KeySyncResult {
   files: KeyFileInfo[];
   updatedAt: number;
   pathUpdates: ServerKeyPathUpdate[];
+  restoredCount: number;
+  missingCount: number;
 }
 
 export interface CloudSyncPullResult {
@@ -199,12 +201,7 @@ export const clearCloudSyncData = (endpoint: string, scope: CloudDataScope) =>
 export const listCloudSyncKeyFiles = (servers: ServerProfile[]) =>
   isTauri() ? invoke<KeyFileInfo[]>("sync_list_key_files", { servers: cloudKeyServers(servers) }) : Promise.resolve([]);
 
-export const uploadCloudSyncKeys = (endpoint: string, passphrase: string, servers: ServerProfile[], operationId: string) =>
+export const syncCloudKeys = (endpoint: string, passphrase: string, servers: ServerProfile[], operationId: string) =>
   isTauri()
-    ? invoke<KeySyncResult>("sync_upload_keys", { endpoint, passphrase, servers: cloudKeyServers(servers), operationId })
-    : Promise.reject(new Error("密钥同步仅可在桌面应用中使用"));
-
-export const downloadCloudSyncKeys = (endpoint: string, passphrase: string, overwrite: boolean, servers: ServerProfile[], operationId: string) =>
-  isTauri()
-    ? invoke<KeySyncResult>("sync_download_keys", { endpoint, passphrase, overwrite, servers: cloudKeyServers(servers), operationId })
+    ? invoke<KeySyncResult>("sync_keys", { endpoint, passphrase, servers: cloudKeyServers(servers), operationId })
     : Promise.reject(new Error("密钥同步仅可在桌面应用中使用"));
