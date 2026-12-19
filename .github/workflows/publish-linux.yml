@@ -1,0 +1,126 @@
+name: Publish Linux packages
+
+# The commit subject selects a completed build, e.g. chore(release): publish Linux v0.1.11
+on:
+  push:
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      startsWith(github.event.head_commit.message, 'chore(release): publish Linux v')
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.select.outputs.tag }}
+      run: ${{ steps.select.outputs.run }}
+      digest: ${{ steps.select.outputs.digest }}
+    steps:
+      - id: select
+        name: Verify the completed main build and all three downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          subject="${MESSAGE%%$'\n'*}"
+          tag=${subject#chore(release): publish Linux }
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          run=$(gh api "repos/$GH_REPO/actions/workflows/linux.yml/runs?event=push&branch=main&status=success" |
+            jq -er --arg title "chore(release): build Linux $tag" \
+              '[.workflow_runs[] | select((.head_commit.message | split("\n")[0]) == $title)][0].id')
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          gh run download "$run" -n linux-x86_64
+          cd packages
+          version=${tag#v}
+          sha256sum "sshStar_${version}_amd64.deb" "sshStar-${version}-1.x86_64.rpm" \
+            "sshStar_${version}_amd64.AppImage" | diff - SHA256SUMS-linux-x86_64.txt
+          echo "digest=$(sha256sum SHA256SUMS-linux-x86_64.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Check desktop startup and WebKit rendering
+        working-directory: packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ./*.deb libarchive-tools xvfb xauth \
+            xdotool dbus-x11 gnome-keyring imagemagick fonts-noto-cjk
+          set -x
+          mkdir rpm
+          bsdtar -xf ./*.rpm -C rpm
+          chmod +x ./*.AppImage
+          export APPIMAGE_EXTRACT_AND_RUN=1 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1
+          for format in deb rpm AppImage; do
+            case $format in
+              deb) bin=$(command -v sshStar) ;;
+              rpm) bin=$(find rpm/usr/bin -type f -executable -print -quit) ;;
+              AppImage) bin=$(echo ./*.AppImage) ;;
+            esac
+            test -x "$bin"
+            export bin format
+            export HOME="$(mktemp -d)"
+            export XDG_STATE_HOME="$HOME/.local/state" XDG_DATA_HOME="$HOME/.local/share"
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24' bash -euxo pipefail <<'TEST'
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets
+          "$bin" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          log="$XDG_STATE_HOME/sshStar/logs/sshStar.log"
+          timeout 60 xdotool search --sync --onlyvisible --name '^sshStar$'
+          for n in {1..30}; do
+            grep -q 'frontend.started' "$log" && break
+            sleep 1
+          done
+          sleep 3
+          kill -0 "$pid"
+          import -window root "$format.png"
+          grep -q 'frontend.started' "$log"
+          if grep -E 'react.render.error|rust.panic|Failed to load SQLite application state' "$log"; then exit 1; fi
+          TEST
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-startup
+          path: packages/*.png
+          retention-days: 7
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Add the verified Linux packages without replacing Windows files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          BUILD_ID: ${{ needs.verify.outputs.run }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          gh run download "$BUILD_ID" -n linux-x86_64
+          cd packages
+          sums=SHA256SUMS-linux-x86_64.txt
+          echo "$DIGEST  $sums" | sha256sum -c -
+          sha256sum -c "$sums"
+          gh release view "$TAG" --json body --jq .body > notes.md
+          test -s notes.md
+          if grep -q '^## Linux x86_64' notes.md; then
+            echo "Linux release notes already present"
+            exit 1
+          fi
+          printf '\n' >> notes.md
+          printf '%s\n' "$MESSAGE" | tail -n +3 >> notes.md
+          gh release upload "$TAG" ./*.deb ./*.rpm ./*.AppImage "$sums"
+          gh release download "$TAG" --dir verified -p '*.deb' -p '*.rpm' -p '*.AppImage' -p "$sums"
+          cmp "$sums" "verified/$sums"
+          (cd verified && sha256sum --check --strict "$sums")
+          gh release edit "$TAG" --notes-file notes.md

@@ -39,6 +39,7 @@ import type {
   NetworkInterface,
   ProcessInfo,
   ServerProfile,
+  SessionState,
   SystemInformation,
 } from "../types";
 
@@ -50,6 +51,7 @@ const DOCK_TAB_HEIGHT = 35;
 interface Props {
   server: ServerProfile;
   filePane: ReactNode;
+  fileNavigation?: SessionState["fileNavigation"];
 }
 
 const DEMO_PROCESSES: ProcessInfo[] = [
@@ -155,7 +157,7 @@ function dockGeometry(splitter: HTMLElement) {
   };
 }
 
-export function SystemDock({ server, filePane }: Props) {
+export function SystemDock({ server, filePane, fileNavigation }: Props) {
   const [active, setActive] = useState<DockView | undefined>("processes");
   const [networkView, setNetworkView] = useState<NetworkView>("listening");
   const [systemInformation, setSystemInformation] = useState<SystemInformation>();
@@ -179,6 +181,11 @@ export function SystemDock({ server, filePane }: Props) {
   const requestGeneration = useRef(0);
   const currentView = useRef({ server, active });
   currentView.current = { server, active };
+
+  useEffect(() => {
+    if (fileNavigation) setActive("files");
+  }, [fileNavigation]);
+
   useEffect(() => {
     requestGeneration.current += 1;
     setSystemInformation(undefined);

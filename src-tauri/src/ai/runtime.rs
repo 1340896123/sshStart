@@ -288,6 +288,11 @@ pub(super) enum AiAgentEventKind {
         model: String,
         api_mode: String,
     },
+    ContextCompression {
+        running: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<super::ContextSummary>,
+    },
     TextDelta {
         delta: String,
     },
@@ -323,6 +328,8 @@ pub(super) enum AiAgentEventKind {
         available: bool,
         input_tokens: u64,
         output_tokens: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary_output_tokens: Option<u64>,
         total_tokens: u64,
         cached_tokens: u64,
         reasoning_tokens: u64,
@@ -513,16 +520,7 @@ impl AgentHook for RunHook {
         let Some(tool_name) = event.tool_name() else {
             return DispatchAction::proceed();
         };
-        let action = self.authorize_tool(event, tool_name).await;
-        // Denied dispatches do not receive an outcome callback in Rig 0.45.
-        if let DispatchAction::Deny(report) = &action {
-            self.finish_tool(
-                &event.id.to_string(),
-                tool_name,
-                &ToolResult::skipped(report.to_string()),
-            );
-        }
-        action
+        self.authorize_tool(event, tool_name).await
     }
 
     async fn on_outcome(&self, _context: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {

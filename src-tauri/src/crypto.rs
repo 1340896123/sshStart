@@ -37,15 +37,28 @@ fn decode_key_file(path: &std::path::Path, label: &str) -> Result<Option<[u8; KE
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("读取{label}失败: {error}")),
     };
-    let decoded = BASE64_STANDARD
+    decode_key(&encoded, label).map(Some)
+}
+
+fn decode_key(encoded: &str, label: &str) -> Result<[u8; KEY_BYTES], String> {
+    BASE64_STANDARD
         .decode(encoded.trim())
-        .map_err(|error| format!("读取{label}失败: {error}"))?;
-    if decoded.len() != KEY_BYTES {
-        return Err(format!("{label}长度无效"));
+        .map_err(|error| format!("读取{label}失败: {error}"))?
+        .try_into()
+        .map_err(|_| format!("{label}长度无效"))
+}
+
+pub fn verify_cloud_key(bytes: &[u8], snapshot: Option<&str>) -> Result<(), String> {
+    let encoded = std::str::from_utf8(bytes).map_err(|_| "云端同步密钥格式无效".to_string())?;
+    let key = decode_key(encoded, "云端同步密钥")?;
+    if let Some(ciphertext) = snapshot {
+        decrypt_json_with_key(
+            ciphertext,
+            key,
+            "密钥与云端应用数据不匹配，请在能解密应用数据的设备上检查密钥备份",
+        )?;
     }
-    let mut key = [0_u8; KEY_BYTES];
-    key.copy_from_slice(&decoded);
-    Ok(Some(key))
+    Ok(())
 }
 
 fn write_key_file(
@@ -176,7 +189,7 @@ pub fn decrypt_cloud_json(raw: &str) -> Result<Value, String> {
     decrypt_json_with_key(
         raw,
         load_cloud_key()?,
-        "无法解密云端数据，请先在云端同步设置中下载并恢复密钥",
+        "无法解密云端数据，请在云端同步设置中输入加密口令并点击“同步密钥”",
     )
 }
 
@@ -302,6 +315,18 @@ pub fn decrypt_with_passphrase(raw: &str, passphrase: &str) -> Result<Vec<u8>, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn account_key_must_match_the_encrypted_snapshot() {
+        use base64::Engine as _;
+        let key = [7_u8; super::KEY_BYTES];
+        let encrypted = super::encrypt_json_with_key(&serde_json::json!({"servers": []}), key).unwrap();
+        let encoded = super::BASE64_STANDARD.encode(key);
+        let wrong = super::BASE64_STANDARD.encode([9_u8; super::KEY_BYTES]);
+        assert!(super::verify_cloud_key(encoded.as_bytes(), Some(&encrypted)).is_ok());
+        assert!(super::verify_cloud_key(wrong.as_bytes(), Some(&encrypted)).is_err());
+        assert!(super::verify_cloud_key(b"invalid", None).is_err());
+    }
+
     #[test]
     fn passphrase_encryption_round_trips_binary_data() {
         let plaintext = b"sshstar\0private-key\xff";

@@ -96,8 +96,6 @@ const applyAiProviderKeys = (config: AiConfig, keys: Map<string, string | null>,
 
 const SIDEBAR_MIN_WIDTH = 210;
 const SIDEBAR_MAX_WIDTH = 420;
-const AI_PANE_MIN_WIDTH = 300;
-const AI_PANE_MAX_WIDTH_RATIO = 0.5;
 const COLUMN_SPLITTER_WIDTH = 7;
 const MAX_SERVER_IMPORT_BYTES = 10 * 1024 * 1024;
 const SECRET_STORE_CONCURRENCY = 8;
@@ -130,7 +128,7 @@ const initialSidebarWidth = () => {
 };
 
 const initialAiPaneWidth = () => {
-  if (window.innerWidth <= 1100) return AI_PANE_MIN_WIDTH;
+  if (window.innerWidth <= 1100) return 300;
   if (window.innerWidth <= 1180) return 330;
   return clampWidth(window.innerWidth * 0.29, 330, 410);
 };
@@ -155,9 +153,7 @@ export default function App() {
   const [aiOpen, setAiOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(initialSidebarWidth);
   const [aiPaneWidth, setAiPaneWidth] = useState(initialAiPaneWidth);
-  const [aiPaneMaxWidth, setAiPaneMaxWidth] = useState(() =>
-    Math.max(AI_PANE_MIN_WIDTH, window.innerWidth * AI_PANE_MAX_WIDTH_RATIO),
-  );
+  const [workspaceWidth, setWorkspaceWidth] = useState(() => window.innerWidth);
   const [serverDialogOpen, setServerDialogOpen] = useState(false);
   const [editingServer, setEditingServer] = useState<ServerProfile>();
   const [serverDialogGroup, setServerDialogGroup] = useState<string>();
@@ -179,6 +175,7 @@ export default function App() {
   syncMetaRef.current = syncMeta;
   const cloudSyncQueue = useRef<Promise<unknown>>(Promise.resolve());
   const appBodyRef = useRef<HTMLDivElement>(null);
+  const workspaceRef = useRef<HTMLElement>(null);
   const importFileRef = useRef<HTMLInputElement>(null);
 
   const activeSession = sessions.find((session) => session.id === activeSessionId);
@@ -311,23 +308,17 @@ export default function App() {
 
   const cloudSyncActivityLabel = cloudSyncActivity?.operation === "pull"
     ? "下载同步"
-    : cloudSyncActivity?.operation === "keys-upload"
-      ? "上传密钥"
-      : cloudSyncActivity?.operation === "keys-download"
-        ? "恢复密钥"
-        : "上传同步";
+    : cloudSyncActivity?.operation === "keys-sync"
+      ? "同步密钥"
+      : "上传同步";
 
   useEffect(() => {
-    const workspace = appBodyRef.current?.querySelector<HTMLElement>(".workspace");
+    const workspace = workspaceRef.current;
     if (!workspace) return;
-    const observer = new ResizeObserver(([entry]) => {
-      const maxWidth = Math.max(AI_PANE_MIN_WIDTH, entry.contentRect.width * AI_PANE_MAX_WIDTH_RATIO);
-      setAiPaneMaxWidth(maxWidth);
-      setAiPaneWidth((current) => Math.min(current, maxWidth));
-    });
+    const observer = new ResizeObserver(([entry]) => setWorkspaceWidth(entry.contentRect.width));
     observer.observe(workspace);
     return () => observer.disconnect();
-  }, []);
+  }, [storageReady]);
 
   useEffect(() => {
     let disposed = false;
@@ -559,7 +550,6 @@ export default function App() {
       connected: false,
       terminalStarted: false,
       cwd: "/",
-      aiMessages: [],
     };
     setSessions((current) => [...current, session]);
     setActiveSessionId(session.id);
@@ -622,9 +612,14 @@ export default function App() {
       else current.primary = update.privateKeyPath;
       paths.set(update.serverId, current);
     });
+    const changedIds: string[] = [];
     const nextServers = snapshotRef.current.servers.map((server) => {
       const update = paths.get(server.id);
       if (!update) return server;
+      const primaryChanged = update.primary !== undefined && update.primary !== server.privateKeyPath;
+      const jumpChanged = server.jumpHost && update.jump !== undefined && update.jump !== server.jumpHost.privateKeyPath;
+      if (!primaryChanged && !jumpChanged) return server;
+      changedIds.push(server.id);
       return {
         ...server,
         privateKeyPath: update.primary ?? server.privateKeyPath,
@@ -633,11 +628,12 @@ export default function App() {
           : undefined,
       };
     });
+    if (!changedIds.length) return;
     // Keep an immediate snapshot for callers that synchronize right after this
     // state update, before React has committed the next render.
     snapshotRef.current = { ...snapshotRef.current, servers: nextServers };
     setServers(nextServers);
-    markSyncChange({ serverIds: paths.keys() });
+    markSyncChange({ serverIds: changedIds });
   };
 
   const copyServerInfo = async (server: ServerProfile) => {
@@ -1173,13 +1169,16 @@ export default function App() {
     commitImportedServers(drafts, [AI_IMPORT_GROUP], AI_IMPORT_GROUP);
 
   const activeTransferCount = transfers.filter((task) => task.status === "queued" || task.status === "running" || task.status === "paused").length;
+  const aiPaneMaxWidth = Math.max(0, workspaceWidth - COLUMN_SPLITTER_WIDTH);
+  const visibleAiPaneWidth = Math.min(aiPaneWidth, aiPaneMaxWidth);
+  const aiExpanded = aiOpen && visibleAiPaneWidth > 0;
 
   const resizeSidebar = (nextWidth: number) => {
     const body = appBodyRef.current;
     const rail = body?.querySelector<HTMLElement>(".activity-rail");
     const operations = body?.querySelector<HTMLElement>(".workspace-session.active .operations-column");
     const aiPane = body?.querySelector<HTMLElement>(".workspace-session.active .ai-pane");
-    const operationsMinWidth = operations ? Number.parseFloat(getComputedStyle(operations).minWidth) : 380;
+    const operationsMinWidth = operations ? Number.parseFloat(getComputedStyle(operations).getPropertyValue("--operations-min-width")) : 380;
     const aiWidth = aiOpen ? aiPane?.getBoundingClientRect().width ?? aiPaneWidth : 34;
     const availableWidth = body
       ? body.getBoundingClientRect().width - (rail?.getBoundingClientRect().width ?? 48) - COLUMN_SPLITTER_WIDTH
@@ -1188,14 +1187,21 @@ export default function App() {
     setSidebarWidth(clampWidth(nextWidth, SIDEBAR_MIN_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, maxWidth)));
   };
 
-  const resizeAiPane = (nextWidth: number) => {
-    const session = appBodyRef.current?.querySelector<HTMLElement>(".workspace-session.active");
-    const operations = session?.querySelector<HTMLElement>(".operations-column");
-    const operationsMinWidth = operations ? Number.parseFloat(getComputedStyle(operations).minWidth) : 380;
-    const availableWidth = session?.getBoundingClientRect().width ?? window.innerWidth - 48 - sidebarWidth - COLUMN_SPLITTER_WIDTH;
-    const maxWidth = Math.min(aiPaneMaxWidth, availableWidth - operationsMinWidth - COLUMN_SPLITTER_WIDTH);
-    setAiPaneWidth(clampWidth(nextWidth, AI_PANE_MIN_WIDTH, Math.max(AI_PANE_MIN_WIDTH, maxWidth)));
+  const openAiPane = () => {
+    if (aiPaneWidth === 0) setAiPaneWidth(initialAiPaneWidth());
+    setAiOpen(true);
   };
+
+  const aiSplitter = aiOpen && (
+    <ColumnSplitter
+      label="调整 AI 助手宽度"
+      value={visibleAiPaneWidth}
+      min={0}
+      max={aiPaneMaxWidth}
+      pane="next"
+      onChange={setAiPaneWidth}
+    />
+  );
 
   if (!storageReady) {
     return (
@@ -1274,13 +1280,13 @@ export default function App() {
               onClick={() => selectSidebar("snippets")}
             ><Braces size={18} /></button>
             <button
-              className={`activity-button ${aiOpen ? "active" : ""}`}
+              className={`activity-button ${aiExpanded ? "active" : ""}`}
               type="button"
               title="AI 助手"
               aria-label="AI 助手"
-              aria-expanded={aiOpen}
+              aria-expanded={aiExpanded}
               aria-controls={activeSession ? `ai-pane-${activeSession.id}` : "ai-pane-empty"}
-              onClick={() => setAiOpen((open) => !open)}
+              onClick={aiExpanded ? () => setAiOpen(false) : openAiPane}
             ><Sparkles size={18} /></button>
           </div>
           <div className="activity-footer">
@@ -1364,7 +1370,13 @@ export default function App() {
           />
         )}
 
-        <main className="workspace">
+        <main
+          ref={workspaceRef}
+          className="workspace"
+          data-ai-collapsed={aiOpen && !aiExpanded}
+          data-operations-collapsed={aiOpen && visibleAiPaneWidth === aiPaneMaxWidth}
+          style={{ "--ai-pane-width": `${aiPaneWidth}px` } as CSSProperties}
+        >
           <div className="session-strip">
             <button
               className="icon-button quiet"
@@ -1393,36 +1405,32 @@ export default function App() {
           </div>
 
           {sessions.length === 0 ? (
-            <div className="workspace-session active" style={{ "--ai-pane-width": `${aiPaneWidth}px` } as CSSProperties}>
-              <div className="empty-workspace">
-                <div className="empty-glyph"><Server size={24} /></div>
-                <h2>选择一台服务器开始</h2>
-                <p>在左侧选择连接，双击服务器或按 Enter 即可打开会话。</p>
-                <button className="primary-button" onClick={() => openServerDialog()}><Plus size={14} /> 添加第一台服务器</button>
+            <div className="workspace-session active">
+              <div className="workspace-main">
+                <div className="empty-workspace">
+                  <div className="empty-glyph"><Server size={24} /></div>
+                  <h2>选择一台服务器开始</h2>
+                  <p>在左侧选择连接，双击服务器或按 Enter 即可打开会话。</p>
+                  <button className="primary-button" onClick={() => openServerDialog()}><Plus size={14} /> 添加第一台服务器</button>
+                </div>
               </div>
+              {aiSplitter}
               {aiOpen && (
-                <>
-                  <ColumnSplitter
-                    label="调整 AI 助手宽度"
-                    value={aiPaneWidth}
-                    min={AI_PANE_MIN_WIDTH}
-                    max={aiPaneMaxWidth}
-                    pane="next"
-                    onChange={resizeAiPane}
-                  />
-                  <aside id="ai-pane-empty" className="ai-pane ai-empty-pane" aria-label="AI 助手">
-                    <div className="ai-header">
-                      <div className="pane-title"><Sparkles size={14} /><span>AI 助手</span></div>
-                      <button className="icon-button quiet" title="关闭助手" aria-label="关闭助手" onClick={() => setAiOpen(false)}><X size={14} /></button>
+                <aside id="ai-pane-empty" className="ai-pane ai-empty-pane" aria-label="AI 助手">
+                  <header className="ai-header">
+                    <div className="pane-title">
+                      <span className="ai-header-mark"><Sparkles size={15} aria-hidden="true" /></span>
+                      <span>AI 助手</span>
                     </div>
-                    <div className="ai-empty-state">
-                      <Sparkles size={28} aria-hidden="true" />
-                      <h2>连接服务器后开始对话</h2>
-                      <p>选择并打开一台服务器，助手会结合当前会话分析问题。</p>
-                      <button className="secondary-button" onClick={() => { setSidebarView("servers"); setSidebarOpen(true); }}>选择服务器</button>
-                    </div>
-                  </aside>
-                </>
+                    <button className="icon-button quiet" title="关闭助手" aria-label="关闭助手" onClick={() => setAiOpen(false)}><X size={14} /></button>
+                  </header>
+                  <div className="ai-empty-state">
+                    <div className="ai-mark"><Sparkles size={23} aria-hidden="true" /></div>
+                    <h2>连接服务器后开始对话</h2>
+                    <p>选择并打开一台服务器，助手会结合当前会话分析问题。</p>
+                    <button className="secondary-button" onClick={() => { setSidebarView("servers"); setSidebarOpen(true); }}>选择服务器</button>
+                  </div>
+                </aside>
               )}
             </div>
           ) : (
@@ -1437,43 +1445,36 @@ export default function App() {
                     id={`workspace-session-${session.id}`}
                     role="tabpanel"
                     aria-labelledby={`session-tab-${session.id}`}
-                    style={{ "--ai-pane-width": `${aiPaneWidth}px` } as CSSProperties}
                   >
-                    <section className="operations-column">
-                      <TerminalPane session={session} server={server} onUpdate={(patch) => updateSession(session.id, patch)} />
-                      <SystemDock
-                        server={server}
-                        filePane={(
-                          <FilePane
-                            session={session}
-                            server={server}
-                            onUpdate={(patch) => updateSession(session.id, patch)}
-                            onTransfer={(request, operation) => startTransfer(session, server, request, operation)}
-                          />
-                        )}
-                      />
-                    </section>
-                    {aiOpen && (
-                      <ColumnSplitter
-                        label="调整 AI 助手宽度"
-                        value={aiPaneWidth}
-                        min={AI_PANE_MIN_WIDTH}
-                        max={aiPaneMaxWidth}
-                        pane="next"
-                        onChange={resizeAiPane}
-                      />
-                    )}
+                    <div className="workspace-main">
+                      <section className="operations-column">
+                        <TerminalPane session={session} server={server} onUpdate={(patch) => updateSession(session.id, patch)} />
+                        <SystemDock
+                          server={server}
+                          fileNavigation={session.fileNavigation}
+                          filePane={(
+                            <FilePane
+                              session={session}
+                              server={server}
+                              onUpdate={(patch) => updateSession(session.id, patch)}
+                              onTransfer={(request, operation) => startTransfer(session, server, request, operation)}
+                            />
+                          )}
+                        />
+                      </section>
+                    </div>
+                    {aiSplitter}
                     <AiPane
                       session={session}
                       server={server}
                       defaultConfig={aiConfig}
-                      hidden={!aiOpen}
+                      hidden={!aiExpanded || session.id !== activeSessionId}
                       onUpdate={(patch) => updateSession(session.id, patch)}
                       onOpenSettings={() => setSettingsOpen(true)}
                       onClose={() => setAiOpen(false)}
                     />
                     {!aiOpen && (
-                      <button className="ai-reopen" title="打开 AI 助手" onClick={() => setAiOpen(true)}><Sparkles size={16} /></button>
+                      <button className="ai-reopen" title="打开 AI 助手" onClick={openAiPane}><Sparkles size={16} /></button>
                     )}
                   </div>
                 );

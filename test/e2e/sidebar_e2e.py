@@ -47,6 +47,17 @@ class SidebarTests(unittest.TestCase):
     def button(self, panel):
         return self.page.locator(f'.activity-button[aria-controls="{panel}"]')
 
+    def drag_ai_pane_to_width(self, width):
+        separator = self.page.get_by_role("separator", name="调整 AI 助手宽度")
+        x, y, current_width = separator.evaluate("""splitter => {
+            const box = splitter.getBoundingClientRect();
+            return [box.x + box.width / 2, box.y + box.height / 2, splitter.nextElementSibling.getBoundingClientRect().width];
+        }""")
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x + current_width - width, y, steps=8)
+        self.page.mouse.up()
+
     def check_navigation(self):
         buttons = self.page.locator(".activity-button[aria-controls]")
         for button in buttons.all():
@@ -210,6 +221,36 @@ class SidebarTests(unittest.TestCase):
         ai.click()
         expect(draft).to_have_value("draft one\nkeep this text")
         self.check_navigation()
+
+    def test_agent_context_compression_settings(self):
+        def open_agent_settings():
+            self.page.get_by_title("设置", exact=True).click()
+            self.page.get_by_role("button", name="Agent", exact=True).click()
+
+        open_agent_settings()
+        enabled = self.page.get_by_role("checkbox", name="自动压缩上下文")
+        threshold = self.page.get_by_role("spinbutton", name="自动压缩阈值")
+        slider = self.page.get_by_role("slider", name="调整自动压缩阈值")
+        expect(enabled).to_be_checked()
+        expect(threshold).to_have_value("80")
+        self.page.get_by_role("spinbutton", name="最大上下文").fill("128000")
+        threshold.fill("70")
+        expect(slider).to_have_value("70")
+        expect(self.page.get_by_text("预计达到 89,600 Token 时触发")).to_be_visible()
+        slider.press("ArrowRight")
+        expect(threshold).to_have_value("71")
+        self.page.get_by_role("button", name="保存设置", exact=True).click()
+        self.page.get_by_role("button", name="关闭设置", exact=True).click()
+        open_agent_settings()
+        expect(threshold).to_have_value("71")
+        enabled.press("Space")
+        expect(threshold).to_have_count(0)
+        self.page.get_by_role("button", name="保存设置", exact=True).click()
+        self.page.get_by_role("button", name="关闭设置", exact=True).click()
+        open_agent_settings()
+        expect(enabled).not_to_be_checked()
+        enabled.press("Space")
+        expect(threshold).to_have_value("71")
 
     def test_ai_provider_tree_links_selection_and_supports_keyboard(self):
         self.open_session()
@@ -550,7 +591,8 @@ class SidebarTests(unittest.TestCase):
         pane.get_by_role("textbox", name="给 AI 助手发送消息").click(position={"x": 10, "y": 10})
         expect(context).to_have_count(0)
         self.page.set_viewport_size({"width": 960, "height": 620})
-        self.page.get_by_role("separator", name="调整 AI 助手宽度").press("Home")
+        self.drag_ai_pane_to_width(300)
+        expect(pane).to_have_css("width", "300px")
         for name in ["会话统计", "当前会话 Token 用量", "上下文用量"]:
             trigger = pane.get_by_role("button", name=name, exact=True)
             trigger.click()
@@ -596,21 +638,32 @@ class SidebarTests(unittest.TestCase):
     def test_ai_composer_controls_fit_narrow_pane(self):
         self.open_session()
         separator = self.page.get_by_role("separator", name="调整 AI 助手宽度")
-        for key in ["Home", "End"]:
-            separator.press(key)
-            pane = self.page.locator(".workspace-session.active .ai-pane")
-            bounds = pane.bounding_box()
-            for control in [".composer-add-button", ".approval-policy-control", ".composer-model-trigger", ".send-button"]:
-                box = pane.locator(control).bounding_box()
-                self.assertGreaterEqual(box["x"], bounds["x"])
-                self.assertLessEqual(box["x"] + box["width"], bounds["x"] + bounds["width"])
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        for layout in ["narrow", "wide"]:
+            if layout == "narrow":
+                self.drag_ai_pane_to_width(300)
+                expect(pane).to_have_css("width", "300px")
+            else:
+                separator.press("End")
+                expect(pane).not_to_have_css("width", "300px")
+            overflowing_controls = pane.evaluate("""pane => {
+                const bounds = pane.getBoundingClientRect();
+                const selectors = ['.composer-add-button', '.approval-policy-control', '.composer-model-trigger', '.send-button'];
+                return selectors.filter(selector => {
+                    const box = pane.querySelector(selector).getBoundingClientRect();
+                    return box.left < bounds.left || box.right > bounds.right;
+                });
+            }""")
+            self.assertEqual(overflowing_controls, [])
             pane.get_by_role("button", name="选择模型：").click()
             picker = pane.get_by_role("dialog", name="选择对话模型")
             expect(picker).to_be_visible()
-            box = picker.bounding_box()
-            self.assertGreaterEqual(box["x"], bounds["x"])
-            self.assertLessEqual(box["x"] + box["width"], bounds["x"] + bounds["width"])
-            pane.screenshot(path=str(OUTPUT / f"ai-composer-{key.lower()}.png"))
+            self.assertTrue(picker.evaluate("""picker => {
+                const bounds = picker.closest('.ai-pane').getBoundingClientRect();
+                const box = picker.getBoundingClientRect();
+                return box.left >= bounds.left && box.right <= bounds.right;
+            }"""))
+            pane.screenshot(path=str(OUTPUT / f"ai-composer-{layout}.png"))
             self.page.keyboard.press("Escape")
 
     def test_ai_model_picker_fits_minimum_window_with_multiline_draft(self):
@@ -679,6 +732,49 @@ class SidebarTests(unittest.TestCase):
         expect(queue).to_have_count(0)
         self.finish_ai(pane)
 
+    def test_ai_long_pending_message_keeps_actions_available(self):
+        self.open_session()
+        self.mock_ai()
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        draft = pane.get_by_role("textbox", name="给 AI 助手发送消息")
+        self.send_ai(pane, "当前任务")
+        prompt = "下载 https://example.test/" + "a" * 4096 + "\n保留这一行"
+        draft.fill(prompt)
+        draft.press("Enter")
+        queue = pane.get_by_role("region", name="待发送消息队列")
+        row = queue.get_by_role("listitem")
+        for width in [620, 300, 180]:
+            self.drag_ai_pane_to_width(width)
+            expect(pane).to_have_css("width", f"{width}px")
+            expect(row.get_by_role("button")).to_have_count(3)
+            self.assertEqual(row.evaluate("""row => {
+                const bounds = row.getBoundingClientRect();
+                const preview = row.querySelector('strong').getBoundingClientRect();
+                const lineCenter = preview.top + preview.height / 2;
+                return Array.from(row.querySelectorAll('button')).filter(button => {
+                    const box = button.getBoundingClientRect();
+                    return box.left < preview.right || box.right > bounds.right
+                        || Math.abs(box.top + box.height / 2 - lineCenter) > 1;
+                }).map(button => button.title);
+            }"""), [])
+            action_label = row.locator(".ai-pending-text-action span").first
+            if width == 180:
+                expect(action_label).to_be_hidden()
+            else:
+                expect(action_label).to_be_visible()
+        self.assertLess(len(row.locator("strong").inner_text()), 200)
+        row.get_by_role("button", name="编辑：").click()
+        editor = row.get_by_role("textbox", name="编辑排队消息", exact=True)
+        expect(editor).to_have_value(prompt)
+        editor.fill(prompt + "\n修改内容")
+        row.get_by_role("button", name="保存编辑", exact=True).click()
+        row.get_by_role("button", name="编辑：").click()
+        expect(editor).to_have_value(prompt + "\n修改内容")
+        row.get_by_role("button", name="取消编辑", exact=True).click()
+        row.get_by_role("button", name="移除待发送消息：").click()
+        expect(queue).to_have_count(0)
+        self.finish_ai(pane)
+
     def test_ai_edit_pending_message_keeps_order_and_composer_draft(self):
         self.open_session()
         self.mock_ai()
@@ -691,7 +787,7 @@ class SidebarTests(unittest.TestCase):
         draft.fill("保留输入框中的草稿")
         queue = pane.get_by_role("region", name="待发送消息队列")
         expect(queue.locator("li")).to_have_count(3)
-        self.page.get_by_role("separator", name="调整 AI 助手宽度").press("Home")
+        self.drag_ai_pane_to_width(300)
         queue.get_by_role("button", name="编辑：排队 B", exact=True).click()
         editor = queue.get_by_role("textbox", name="编辑排队消息", exact=True)
         expect(editor).to_be_focused()
@@ -904,6 +1000,163 @@ class SidebarTests(unittest.TestCase):
         expect(error).not_to_contain_text("秒后自动重试")
         self.assertEqual(self.page.evaluate("window.aiCalls.filter(c => c.command === 'run_ai_agent').length"), 2)
 
+    def test_ai_long_turn_keeps_history_and_only_renders_nearby_steps(self):
+        self.open_session()
+        self.mock_ai()
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        messages = pane.locator(".ai-messages")
+        self.send_ai(pane, "检查日志")
+        self.page.evaluate(r"""() => {
+            window.emitAi({type: 'run_started'});
+            window.report = '';
+            for (let i = 0; i < 100; i++) {
+                const delta = '检查 **目录 ' + i + '**\n\n';
+                window.report += delta;
+                window.emitAi({type: 'text_delta', delta});
+                const call = { actionId: 't' + i, command: 'ls /var/log/' + i,
+                    startedAt: Date.now(), tool: 'exec_command' };
+                window.emitAi({...call, type: 'tool_started', arguments: {}});
+                window.emitAi({...call, type: 'tool_finished', completedAt: Date.now(),
+                    status: 'completed', exitCode: 0, output: '日志'.repeat(4096) + '结束' + i});
+            }
+        }""")
+        last = messages.get_by_text("ls /var/log/99", exact=True)
+        expect(last).to_be_in_viewport()
+        self.assertLess(messages.locator(".tool-call").count(), 30)
+        expect(messages.locator(".tool-call pre")).to_have_count(0)
+        messages.evaluate("e => e.scrollTop = 0")
+        expect(messages.get_by_text("目录 0", exact=True)).to_be_in_viewport()
+        first = messages.locator(".tool-call").first
+        first.get_by_role("button", name="展开工具执行区域").click()
+        expect(first.locator("pre")).to_have_text("日志" * 4096 + "结束0")
+        self.page.evaluate("""() => {
+            window.emitAi({type: 'text_delta', delta: '检查'});
+            window.emitAi({type: 'text_delta', delta: '完成'});
+            window.finishAi({content: window.report + '检查完成'});
+        }""")
+        expect(pane.locator(".ai-run-status")).to_have_attribute("data-state", "completed")
+        expect(messages.get_by_text("目录 0", exact=True)).to_be_in_viewport()
+        messages.evaluate("e => e.scrollTop = e.scrollHeight")
+        expect(messages.get_by_text("检查完成", exact=True)).to_be_in_viewport()
+        expect(messages.locator(".tool-call pre")).to_have_count(0)
+        messages.get_by_role("button", name="复制消息", exact=True).last.click()
+        self.assertTrue(self.page.evaluate("async () => await navigator.clipboard.readText() === window.report + '检查完成'"))
+        messages.evaluate("e => e.scrollTop = 0")
+        expect(first.locator("pre")).to_have_text("日志" * 4096 + "结束0")
+        first.get_by_role("button", name="折叠工具执行区域").click()
+        expect(messages.locator(".tool-call pre")).to_have_count(0)
+        self.send_ai(pane, "继续查看")
+        expect(messages.get_by_text("继续查看", exact=True)).to_be_in_viewport()
+        self.assertTrue(self.page.evaluate("window.aiRun.messages[1].content === window.report + '检查完成'"))
+        self.finish_ai(pane)
+        pane.get_by_role("button", name="新建会话").click()
+        pane.get_by_role("button", name="历史会话").click()
+        pane.locator(".ai-history-select").first.click()
+        expect(messages.get_by_text("继续查看", exact=True)).to_be_in_viewport()
+        self.assertLess(messages.locator(".tool-call").count(), 30)
+
+    def test_ai_stream_follows_the_bottom_when_the_composer_grows(self):
+        self.open_session()
+        self.mock_ai()
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        messages = pane.locator(".ai-messages")
+        self.send_ai(pane, "分析目录")
+        self.page.evaluate(r"""window.emitAi({type: 'text_delta', delta: '第一批内容\n\n'.repeat(40) + '**第一批结束**'})""")
+        expect(messages.get_by_text("第一批结束", exact=True)).to_be_in_viewport()
+        draft = pane.get_by_role("textbox", name="给 AI 助手发送消息")
+        draft.fill("正在输入下一条消息\n" * 6)
+        draft.press_sequentially("new message")
+        self.page.evaluate(r"""window.emitAi({type: 'text_delta', delta: '\n\n第二批内容\n\n'.repeat(20) + '**第二批结束**'})""")
+        expect(messages.get_by_text("第二批结束", exact=True)).to_be_in_viewport()
+        messages.evaluate("e => e.scrollTop = 0")
+        expect(messages.get_by_text("分析目录", exact=True)).to_be_in_viewport()
+        draft.fill("")
+        self.finish_ai(pane)
+        expect(messages.get_by_text("分析目录", exact=True)).to_be_in_viewport()
+
+    def test_ai_long_code_stream_finishes_as_copyable_markdown(self):
+        self.open_session()
+        self.mock_ai()
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        self.send_ai(pane, "查看脚本")
+        self.page.evaluate(r"""() => {
+            window.script = 'echo "检查日志"\n'.repeat(2000);
+            window.response = '脚本如下\n\n```bash\n' + window.script + '```\n\n**完成**';
+            window.emitAi({type: 'text_delta', delta: window.response});
+        }""")
+        expect(pane.locator(".assistant .plain-text")).to_contain_text("**完成**")
+        self.page.evaluate("window.finishAi({content: window.response})")
+        expect(pane.locator(".markdown-body strong")).to_have_text("完成")
+        expect(pane.locator(".markdown-body strong")).to_be_in_viewport()
+        expect(pane.locator(".markdown-code .token")).to_have_count(0)
+        pane.get_by_role("button", name="复制代码").click()
+        self.assertTrue(self.page.evaluate("async () => await navigator.clipboard.readText() === window.script.trimEnd()"))
+
+    def test_ai_links_open_the_default_browser_or_current_session_files(self):
+        self.open_session()
+        self.mock_ai()
+        self.page.evaluate("""() => {
+            const invoke = window.__TAURI_INTERNALS__.invoke;
+            window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+                const result = invoke(command, args);
+                if (command === 'locate_remote_path') {
+                    const directory = '/tmp/release.d';
+                    const file = directory + '/升级 包#1';
+                    if (args.path.endsWith('/missing')) throw '远程路径不存在';
+                    return {
+                        directory,
+                        files: [{ name: '升级 包#1', path: file, isDir: false, size: 42, permissions: '-rw-------' }],
+                        selectedFile: args.path === file ? file : null,
+                    };
+                }
+                if (command === 'get_system_file_icons') return [];
+                if (command === 'plugin:opener|open_url' && args.url.startsWith('http:')) throw '系统无法打开网址';
+                return result;
+            };
+        }""")
+        pane = self.page.locator(".workspace-session.active .ai-pane")
+        markdown = (
+            "[金蝶管理中心](https://mc.example.test:8443/login?from=ssh#main)\n\n"
+            "[HTTP 页面](http://127.0.0.1:18080/)\n\n"
+            "[发布目录](/tmp/release.d)\n\n"
+            "[升级文件](file:///tmp/release.d/%E5%8D%87%E7%BA%A7%20%E5%8C%85%231)\n\n"
+            "[缺失文件](./missing)\n\n"
+            "[未知协议](javascript:alert%281%29)"
+        )
+        self.send_ai(pane, "查看升级目录")
+        self.page.evaluate("content => window.finishAi({ content })", markdown)
+        pane.get_by_role("link", name="金蝶管理中心").press("Enter")
+        self.assertEqual(len(self.context.pages), 1)
+        self.assertEqual(self.page.evaluate("""window.aiCalls.find(c => c.command === 'plugin:opener|open_url').args.url"""),
+                         "https://mc.example.test:8443/login?from=ssh#main")
+        pane.get_by_role("link", name="HTTP 页面").click()
+        expect(pane.get_by_role("alert")).to_contain_text("系统无法打开网址")
+        expect(pane.get_by_role("link", name="未知协议")).to_have_count(0)
+
+        dock = self.page.get_by_label("系统工具")
+        path = dock.get_by_label("远程路径")
+        expect(path).to_be_hidden()
+        pane.get_by_role("button", name="发布目录").click()
+        expect(path).to_have_value("/tmp/release.d")
+        expect(path).to_be_visible()
+        expect(dock.locator("tr.selected")).to_have_count(0)
+        dock.get_by_label("筛选文件").fill("其他文件")
+        pane.get_by_role("button", name="升级文件").click()
+        selected = dock.locator("tr.selected")
+        expect(selected).to_have_count(1)
+        expect(selected).to_contain_text("升级 包#1")
+
+        pane.get_by_role("button", name="缺失文件").click()
+        expect(dock.locator(".pane-error")).to_contain_text("远程路径不存在")
+        expect(path).to_have_value("/tmp/release.d")
+        requests = self.page.evaluate("""window.aiCalls.filter(c => c.command === 'locate_remote_path')
+            .map(c => [c.args.server.host, c.args.path])""")
+        self.assertEqual(requests, [
+            ["127.0.0.1", "/tmp/release.d"],
+            ["127.0.0.1", "/tmp/release.d/升级 包#1"],
+            ["127.0.0.1", "/tmp/release.d/./missing"],
+        ])
+
     def test_ai_approval_announces_pending_state_and_uses_readable_text(self):
         self.open_session()
         self.mock_ai()
@@ -959,6 +1212,13 @@ class SidebarTests(unittest.TestCase):
         pane.screenshot(path=str(OUTPUT / "ai-run-status-executing.png"))
         self.page.evaluate("window.emitAi({ type: 'tool_finished', actionId: 'tool-1', tool: 'exec_command', command: 'systemctl status example-service', output: 'active (running)', exitCode: 0, status: 'completed', startedAt: Date.now() - 65000, completedAt: Date.now() })")
         expect(status).to_have_attribute("data-state", "thinking")
+        tool = pane.locator(".tool-call")
+        expect(tool.locator(".tool-call-preview")).to_have_text("systemctl status example-service")
+        tool.get_by_role("button", name="展开工具执行区域").click()
+        expect(tool.locator(".tool-call-body")).to_have_attribute("aria-hidden", "false")
+        expect(tool.get_by_text("active (running)", exact=True)).to_be_visible()
+        tool.get_by_role("button", name="折叠工具执行区域").click()
+        expect(tool.locator(".tool-call-preview")).to_be_visible()
         self.page.evaluate("window.emitAi({ type: 'text_delta', delta: '服务运行正常。' })")
         expect(status).to_have_attribute("data-state", "responding")
         self.finish_ai(pane)
@@ -1085,6 +1345,33 @@ class SidebarTests(unittest.TestCase):
         tabs.last.press("Delete")
         expect(tabs).to_have_count(1)
         expect(tabs.first).to_be_focused()
+
+    def test_ai_splitter_drags_to_both_workspace_edges(self):
+        self.page.set_viewport_size({"width": 960, "height": 620})
+        separator = self.page.get_by_role("separator", name="调整 AI 助手宽度")
+        workspace = self.page.locator(".workspace")
+        pane = workspace.locator(".workspace-session.active .ai-pane")
+        # Read the settled layout after the viewport crosses a CSS breakpoint.
+        self.page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+        max_width = workspace.bounding_box()["width"] - separator.bounding_box()["width"]
+        expect(separator).to_have_attribute("aria-valuemax", f"{max_width:g}")
+
+        self.drag_ai_pane_to_width(0)
+        expect(pane).to_have_css("width", "0px")
+        self.drag_ai_pane_to_width(max_width)
+        expect(pane).to_have_css("width", f"{max_width:g}px")
+        self.drag_ai_pane_to_width(240)
+        expect(pane).to_have_css("width", "240px")
+
+        self.open_session()
+        self.drag_ai_pane_to_width(max_width)
+        expect(pane).to_have_css("width", f"{max_width:g}px")
+        expect(workspace.locator(".operations-column")).to_be_hidden()
+        separator.press("Home")
+        expect(pane).to_have_css("width", "0px")
+        expect(workspace.locator(".terminal-status")).to_be_visible()
+        self.drag_ai_pane_to_width(300)
+        expect(pane.get_by_role("textbox", name="给 AI 助手发送消息")).to_be_visible()
 
     def test_narrow_window_keeps_panels_inside_workspace(self):
         self.open_session()

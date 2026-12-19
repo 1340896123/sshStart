@@ -1,6 +1,5 @@
 """Install an already built site atomically; preserve other Caddy applications."""
 
-import fcntl
 import hashlib
 import json
 import os
@@ -10,10 +9,41 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import zipfile
 
 
 def run(*args):
     subprocess.run(args, check=True)
+
+
+def verify_downloads(release_root):
+    metadata = json.loads((release_root / "release.json").read_text(encoding="utf-8"))
+    downloads = release_root / "downloads"
+    sums = (downloads / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+    kinds = ["exe", "msi"]
+    if "zip" in metadata:
+        kinds.append("zip")
+    for kind in kinds:
+        asset = metadata[kind]
+        name = asset["name"]
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+\." + kind, name):
+            raise ValueError("Invalid asset name")
+        path = downloads / name
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if path.stat().st_size != asset["size"] or digest != asset["sha256"]:
+            raise RuntimeError("Installer checksum verification failed: " + name)
+        if not any(line.split() in ([digest, name], [digest, "*" + name]) for line in sums):
+            raise RuntimeError("Missing installer checksum entry: " + name)
+    if "zip" in metadata:
+        with zipfile.ZipFile(downloads / metadata["zip"]["name"]) as archive:
+            expected = [metadata[kind] for kind in ("exe", "msi")]
+            if sorted(archive.namelist()) != sorted(item["name"] for item in expected):
+                raise ValueError("Unexpected Windows ZIP contents")
+            for item in expected:
+                entry = archive.getinfo(item["name"])
+                if entry.file_size != item["size"] or hashlib.sha256(archive.read(entry)).hexdigest() != item["sha256"]:
+                    raise ValueError("Installer mismatch in Windows ZIP: " + item["name"])
+    return metadata
 
 
 def deploy(archive_name, snippet_name, release_id):
@@ -50,18 +80,7 @@ def deploy(archive_name, snippet_name, release_id):
     for name in ["index.html", "404.html", "images/workspace.webp", "images/files.webp", "images/models.webp"]:
         if not (release_root / name).is_file():
             raise RuntimeError("Missing website file: " + name)
-    metadata = json.loads((release_root / "release.json").read_text())
-    for kind in ["exe", "msi"]:
-        asset = metadata[kind]
-        if Path(asset["name"]).name != asset["name"]:
-            raise ValueError("Invalid asset name")
-        path = release_root / "downloads" / asset["name"]
-        if path.stat().st_size != asset["size"] or hashlib.sha256(path.read_bytes()).hexdigest() != asset["sha256"]:
-            raise RuntimeError("Installer checksum verification failed: " + asset["name"])
-    sums = (release_root / "downloads" / "SHA256SUMS.txt").read_text()
-    for kind in ["exe", "msi"]:
-        if metadata[kind]["sha256"] not in sums or metadata[kind]["name"] not in sums:
-            raise RuntimeError("Missing installer checksum entry")
+    metadata = verify_downloads(release_root)
 
     backup = Path("/var/backups/sshstar-website") / release_id
     backup.mkdir(parents=True)
@@ -104,6 +123,8 @@ def deploy(archive_name, snippet_name, release_id):
 
 
 if __name__ == "__main__":
+    import fcntl
+
     if len(sys.argv) != 4:
         raise SystemExit("Usage: install-website.py ARCHIVE CADDY_SNIPPET RELEASE_ID")
     with open("/run/lock/sshstar-website.lock", "w") as lock:

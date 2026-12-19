@@ -1,9 +1,6 @@
 import {
-  lazy,
-  Suspense,
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -14,25 +11,22 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowUp,
-  BrainCircuit,
-  Check,
   ChevronDown,
   ChevronRight,
-  CircleGauge,
-  CircleStop,
-  Copy,
   FileText,
+  FolderTree,
+  HardDrive,
   History,
   ImageIcon,
   MessageSquarePlus,
   Play,
   Plus,
+  ScrollText,
   ShieldAlert,
   ShieldCheck,
   Settings2,
   Sparkles,
   Square,
-  TerminalSquare,
   X,
 } from "lucide-react";
 import {
@@ -43,31 +37,23 @@ import {
   type AiConversation,
 } from "../aiHistory";
 import { useAiAgent } from "../ai/useAiAgent";
-import { formatBytes, isTauri, uid } from "../lib";
+import { formatBytes, isTauri, joinRemotePath, uid } from "../lib";
 import { changeAiModelSettings, resolveAiConversationConfig } from "../types";
 import type {
-  AiActionStatus,
   AiApprovalPolicy,
   AiConfig,
   AiImageAttachment,
   AiMessage,
-  AiMessageType,
   AiModelSettings,
-  AiReasoning,
-  AiTextSegment,
-  AiToolResult,
   ServerProfile,
   SessionState,
 } from "../types";
 import { AiHistoryPopover } from "./AiHistoryPopover";
 import { AiConversationStats } from "./AiConversationStats";
+import { AiMessageList } from "./AiMessageList";
 import { AiModelControls } from "./AiModelControls";
 import { AiPendingMessage } from "./AiPendingMessage";
 import { AiRunStatus } from "./AiRunStatus";
-
-const MarkdownMessage = lazy(() => import("./MarkdownMessage").then((module) => ({
-  default: module.MarkdownMessage,
-})));
 
 interface Props {
   session: SessionState;
@@ -109,29 +95,11 @@ interface PastedAttachmentSource {
   blob: Blob;
 }
 
-type AiTimelineItem =
-  | { kind: "text"; segment: AiTextSegment; index: number; sequence: number }
-  | { kind: "reasoning"; reasoning: AiReasoning; index: number; sequence: number }
-  | { kind: "tool"; toolCall: AiToolResult; index: number; sequence: number };
-
-const STARTERS = ["检查磁盘与内存使用", "查看最近的错误日志", "分析当前目录的部署结构"];
-const TOOL_LABELS: Record<string, string> = {
-  exec_command: "命令执行",
-};
-const ACTION_STATUS_LABELS: Record<AiActionStatus, string> = {
-  started: "开始",
-  running: "执行中",
-  completed: "已完成",
-  error: "错误",
-  rejected: "已拒绝",
-  cancelled: "已停止",
-};
-const MESSAGE_TYPE_LABELS: Record<AiMessageType, string> = {
-  text: "文本",
-  tool: "工具",
-  approval: "审批",
-  error: "错误消息",
-};
+const STARTERS = [
+  { label: "检查磁盘与内存使用", Icon: HardDrive },
+  { label: "查看最近的错误日志", Icon: ScrollText },
+  { label: "分析当前目录的部署结构", Icon: FolderTree },
+];
 type AiPermissionMode = AiApprovalPolicy;
 
 const PERMISSION_META: Record<AiPermissionMode, { label: string; description: string }> = {
@@ -170,152 +138,9 @@ const pastedImageName = (file: File) => {
 
 const pastedTextName = () => `pasted-text-${new Date().toISOString().replace(/[:.]/g, "-")}.txt`;
 
-const formatActionTime = (timestamp: number) => {
-  const value = new Date(timestamp);
-  return `${value.toLocaleTimeString("zh-CN", { hour12: false })}.${String(value.getMilliseconds()).padStart(3, "0")}`;
-};
-
-const formatActionDuration = (startedAt: number, completedAt?: number) => {
-  if (!completedAt) return undefined;
-  const duration = Math.max(0, completedAt - startedAt);
-  return duration < 1_000
-    ? `${duration}ms`
-    : `${(duration / 1_000).toFixed(duration < 10_000 ? 2 : 1)}s`;
-};
-
-const shortActionId = (id: string) => id.length > 14 ? `${id.slice(0, 6)}…${id.slice(-6)}` : id;
-
-const timelineForMessage = (message: AiMessage): AiTimelineItem[] => [
-  ...(message.textSegments ?? []).map((segment, index): AiTimelineItem => ({
-    kind: "text",
-    segment,
-    index,
-    sequence: segment.sequence,
-  })),
-  ...(message.reasonings ?? []).map((reasoning, index): AiTimelineItem => ({
-    kind: "reasoning",
-    reasoning,
-    index,
-    sequence: reasoning.sequence,
-  })),
-  ...(message.toolCalls ?? []).map((toolCall, index): AiTimelineItem => ({
-    kind: "tool",
-    toolCall,
-    index,
-    sequence: toolCall.sequence,
-  })),
-].sort((left, right) => left.sequence - right.sequence || left.index - right.index);
-
-function CopyAction({ text, label, className }: { text: string; label: string; className: string }) {
-  const [copied, setCopied] = useState(false);
-  const resetTimerRef = useRef<number>();
-
-  useEffect(() => () => {
-    if (resetTimerRef.current) window.clearTimeout(resetTimerRef.current);
-  }, []);
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      return;
-    }
-    setCopied(true);
-    if (resetTimerRef.current) window.clearTimeout(resetTimerRef.current);
-    resetTimerRef.current = window.setTimeout(() => setCopied(false), 1_200);
-  };
-
-  return (
-    <button
-      className={`copy-action ${className}`}
-      type="button"
-      title={copied ? "已复制" : label}
-      aria-label={copied ? "已复制" : label}
-      onClick={() => void copy()}
-    >
-      {copied ? <Check size={11} /> : <Copy size={11} />}
-    </button>
-  );
-}
-
-function ToolCallCard({ toolCall, onStop }: { toolCall: AiToolResult; onStop?: () => void }) {
-  const running = toolCall.status === "started" || toolCall.status === "running";
-  const [expanded, setExpanded] = useState(running);
-  const contentId = useId();
-  const failed = toolCall.status === "error";
-  const stopped = toolCall.status === "rejected" || toolCall.status === "cancelled";
-  const duration = formatActionDuration(toolCall.startedAt, toolCall.completedAt);
-
-  useEffect(() => {
-    setExpanded(running);
-  }, [running]);
-
-  return (
-    <div className={`tool-call ${expanded ? "expanded" : "collapsed"} status-${toolCall.status}`}>
-      <div className="tool-call-header">
-        <button
-          className="tool-call-toggle"
-          type="button"
-          aria-label={expanded ? "折叠工具执行区域" : "展开工具执行区域"}
-          aria-expanded={expanded}
-          aria-controls={contentId}
-          onClick={() => setExpanded((current) => !current)}
-        >
-          {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          <TerminalSquare size={12} />
-          <span className="tool-call-name">{TOOL_LABELS[toolCall.tool] ?? toolCall.tool}</span>
-          {toolCall.status === "started"
-            ? <Play className="tool-call-status started" size={12} />
-            : running
-              ? <CircleGauge className="tool-call-status running" size={12} />
-              : failed || stopped
-                ? <X className="tool-call-status failed" size={12} />
-                : <Check className="tool-call-status" size={12} />}
-          <span className={`tool-call-status-label ${toolCall.status}`}>
-            {ACTION_STATUS_LABELS[toolCall.status]}
-          </span>
-        </button>
-        {onStop && (
-          <button
-            className="copy-action tool-call-stop"
-            type="button"
-            title="停止命令"
-            aria-label="停止命令"
-            onClick={onStop}
-          >
-            <CircleStop size={12} />
-          </button>
-        )}
-        <CopyAction className="tool-call-copy" label="复制命令" text={toolCall.command} />
-      </div>
-      <div className="tool-call-body" id={contentId} aria-hidden={!expanded}>
-        <div className="tool-call-content">
-          <div className="tool-call-metadata">
-            <code title={toolCall.id}>ID {shortActionId(toolCall.id)}</code>
-            <time dateTime={new Date(toolCall.startedAt).toISOString()}>
-              {formatActionTime(toolCall.startedAt)}
-            </time>
-            {duration && <span>{duration}</span>}
-          </div>
-          <code>$ {toolCall.command}</code>
-          {toolCall.output
-            ? <pre>{toolCall.output}</pre>
-            : running
-              ? <pre>助手正在执行…</pre>
-              : stopped
-                ? <pre>{toolCall.status === "cancelled" ? "命令已停止，助手将继续处理" : "工具调用已拒绝"}</pre>
-                : failed
-                  ? <pre>工具执行失败</pre>
-                  : null}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function AiPane({ session, server, defaultConfig, hidden = false, onUpdate, onOpenSettings, onClose }: Props) {
   const [drafts, setDrafts] = useState<Record<string, AiComposerDraft>>({});
-  const [thinkingOpen, setThinkingOpen] = useState<Record<string, boolean>>({});
+  const [messages, setMessages] = useState<AiMessage[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [conversations, setConversations] = useState<AiConversation[]>(readAiConversations);
   const [activeConversationId, setActiveConversationId] = useState<string>();
@@ -339,16 +164,18 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
   const setInput = (value: SetStateAction<string>) => updateDraft("input", value);
   const setAttachments = (value: SetStateAction<DraftAiAttachment[]>) => updateDraft("attachments", value);
   const setPasteNotice = (value: SetStateAction<string | undefined>) => updateDraft("pasteNotice", value);
+  const updateRef = useRef(onUpdate);
+  useLayoutEffect(() => { updateRef.current = onUpdate; }, [onUpdate]);
+  const openRemotePath = useCallback((path: string) => {
+    updateRef.current({ fileNavigation: { path: path.startsWith("/") ? path : joinRemotePath(session.cwd, path) } });
+  }, [session.cwd]);
   const activeConversationIdRef = useRef<string>();
   const conversationsRef = useRef(conversations);
-  const messagesRef = useRef(session.aiMessages);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const historyControlRef = useRef<HTMLDivElement>(null);
   const historyTriggerRef = useRef<HTMLButtonElement>(null);
-  const messagesContainerRef = useRef<HTMLDivElement>(null);
   const shouldStickToBottomRef = useRef(true);
-  messagesRef.current = session.aiMessages;
 
   const replaceHistory = (next: AiConversation[]) => {
     const published = publishAiConversations(next);
@@ -371,8 +198,7 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
   };
 
   const commitMessages = (next: AiMessage[], persist: boolean) => {
-    messagesRef.current = next;
-    onUpdate({ aiMessages: next });
+    setMessages(next);
     if (!persist || next.length === 0) return;
     const conversationId = activeConversationIdRef.current ?? uid("ai-conversation");
     if (!activeConversationIdRef.current) {
@@ -393,11 +219,11 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
   const agent = useAiAgent({
     config,
     server,
-    messages: session.aiMessages,
+    messages,
     onMessagesChange: commitMessages,
     approvalPolicy,
   });
-  const latestMessage = session.aiMessages[session.aiMessages.length - 1];
+  const latestMessage = messages[messages.length - 1];
   const statusMessage = latestMessage?.role === "assistant" ? latestMessage : undefined;
 
   const focusComposer = () => window.requestAnimationFrame(() => {
@@ -414,29 +240,16 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
     [conversations, server.id],
   );
 
-  const followLatestMessage = useCallback(() => {
-    const container = messagesContainerRef.current;
-    if (!container || !shouldStickToBottomRef.current) return;
-    container.scrollTop = container.scrollHeight;
-  }, []);
-
-  useLayoutEffect(followLatestMessage, [followLatestMessage, session.aiMessages, hidden]);
-
-  useLayoutEffect(() => {
-    // 输入框变高时，跟随最新消息。用户已向上翻看时保留阅读位置。
-    const container = messagesContainerRef.current;
-    if (!container || hidden) return;
-    const observer = new ResizeObserver(followLatestMessage);
-    observer.observe(container);
-    return () => observer.disconnect();
-  }, [followLatestMessage, hidden]);
-
   useLayoutEffect(() => {
     const textarea = inputRef.current;
-    // 旧版 WebView2 需要手动按内容调整输入框高度。
-    if (!textarea || CSS.supports("field-sizing", "content")) return;
+    if (hidden || !textarea || CSS.supports("field-sizing", "content")) return;
+    // 旧版 WebView2 需要手动调整输入框高度。测量时固定外层高度，避免消息滚动跳动。
+    const inputArea = textarea.parentElement;
+    if (!inputArea) return;
+    inputArea.style.minHeight = inputArea.offsetHeight + "px";
     textarea.style.height = "auto";
-    textarea.style.height = `${textarea.scrollHeight}px`;
+    textarea.style.height = textarea.scrollHeight + "px";
+    inputArea.style.minHeight = "";
   }, [input, hidden, activeConversationId]);
 
   useEffect(() => {
@@ -579,10 +392,8 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
     activeConversationIdRef.current = conversation?.id;
     setActiveConversationId(conversation?.id);
     setModelSelections(conversation?.modelSelections ?? []);
-    setThinkingOpen({});
     shouldStickToBottomRef.current = true;
-    messagesRef.current = conversation?.messages ?? [];
-    onUpdate({ aiMessages: messagesRef.current });
+    setMessages(conversation?.messages ?? []);
   };
 
   const startNewConversation = () => {
@@ -616,8 +427,8 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
   const editFailedRequest = (messageId: string) => {
     if (agent.running || input.trim() || attachments.length) return;
     agent.cancelRetry();
-    const index = session.aiMessages.findIndex((message) => message.id === messageId);
-    const request = session.aiMessages.slice(0, index).reverse().find((message) => message.role === "user");
+    const index = messages.findIndex((message) => message.id === messageId);
+    const request = messages.slice(0, index).reverse().find((message) => message.role === "user");
     if (!request) return;
     setInput(request.content);
     setAttachments((request.attachments ?? []).map((attachment) => ({ ...attachment, status: "ready" })));
@@ -649,15 +460,22 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
   };
   const hasDraft = Boolean(input.trim() || attachments.length);
   const sendLabel = agent.running || agent.pendingMessages.length ? "加入队列" : "发送";
+  const isEmpty = messages.length === 0;
 
   return (
     <aside id={`ai-pane-${session.id}`} className="ai-pane" hidden={hidden} aria-label="AI 助手">
-      <div className="ai-header">
+      <header className="ai-header">
         <div className="pane-title">
-          <Sparkles size={14} />
-          <span>AI 助手</span>
+          <span className="ai-header-mark"><Sparkles size={15} aria-hidden="true" /></span>
+          <div className="ai-header-copy">
+            <span>AI 助手</span>
+            <span className="ai-context" title={contextLabel}>
+              <span>{server.name}</span>
+              <ChevronRight size={10} aria-hidden="true" />
+              <code>{session.cwd}</code>
+            </span>
+          </div>
         </div>
-        <span className="header-spacer" />
         <button className="icon-button quiet" title="新建会话" aria-label="新建会话" onClick={startNewConversation}>
           <MessageSquarePlus size={14} />
         </button>
@@ -693,208 +511,50 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
         >
           <X size={14} />
         </button>
-      </div>
-      <div className="ai-context">
-        <span className="environment-dot" />
-        <span>{contextLabel}</span>
-      </div>
-      <AiRunStatus
-        message={statusMessage}
-        running={agent.running && agent.activeMessageId === statusMessage?.id}
-        stopping={agent.stopping}
-        resolvingApprovalId={agent.resolvingApprovalId}
-        hidden={hidden}
-      />
+      </header>
 
-      <div
-        className="ai-messages"
-        ref={messagesContainerRef}
-        onScroll={({ currentTarget }) => {
-          const distanceFromBottom = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight;
-          shouldStickToBottomRef.current = distanceFromBottom <= 24;
-        }}
-      >
-        {session.aiMessages.length === 0 && (
+      {isEmpty ? (
+        <div className="ai-messages empty">
           <div className="ai-welcome">
-            <div className="ai-mark"><Sparkles size={24} /></div>
+            <div className="ai-mark"><Sparkles size={23} aria-hidden="true" /></div>
             <h3>有什么可以帮你？</h3>
-            <p>一起排查问题，或完成服务器上的任务。</p>
+            <p>询问当前服务器的状态，或描述要完成的任务。</p>
             <div className="starter-list">
-              {STARTERS.map((starter) => (
-                <button key={starter} onClick={() => void send(starter)}>
-                  <span>{starter}</span>
-                  <ChevronRight size={13} />
+              {STARTERS.map(({ label, Icon }) => (
+                <button key={label} type="button" onClick={() => send(label)}>
+                  <Icon size={15} aria-hidden="true" />
+                  <span>{label}</span>
+                  <ChevronRight size={13} aria-hidden="true" />
                 </button>
               ))}
             </div>
           </div>
-        )}
-        {session.aiMessages.map((message) => {
-          const timeline = timelineForMessage(message);
-          const hasTextTimeline = Boolean(message.textSegments?.length);
-          const isStreaming = agent.running && agent.activeMessageId === message.id;
-          const approvalResolving = agent.resolvingApprovalId === message.approval?.id;
-          return (
-            <article
-              className={`ai-message ${message.role} status-${message.status} ${isStreaming ? "streaming" : ""}`}
-              data-message-type={message.messageType}
-              key={message.id}
-            >
-              <div className="message-meta" title={`${MESSAGE_TYPE_LABELS[message.messageType]} · ${formatActionTime(message.updatedAt)}`}>
-                {message.role === "assistant" && <span className="message-avatar"><Sparkles size={13} aria-hidden="true" /></span>}
-                <span className="message-author">{message.role === "user" ? "你" : "sshStar"}</span>
-                {message.status !== "completed" && <span className={`message-status ${message.status}`}>
-                  {ACTION_STATUS_LABELS[message.status]}
-                </span>}
-                {message.content.trim() && (
-                  <CopyAction className="message-copy-button" label="复制消息" text={message.content} />
-                )}
-              </div>
-              {message.attachments?.length ? (
-                <div className="message-attachments" aria-label="服务器临时文件引用">
-                  {message.attachments.map((attachment) => (
-                    <div className="attachment-reference ready" key={attachment.id} title={attachment.remotePath}>
-                      {attachment.kind === "image"
-                        ? <ImageIcon size={13} aria-hidden="true" />
-                        : <FileText size={13} aria-hidden="true" />}
-                      <span className="attachment-reference-copy">
-                        <strong>{attachment.name}</strong>
-                        <code>{attachment.remotePath}</code>
-                      </span>
-                      <small>{formatBytes(attachment.size)}</small>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-              {timeline.map((item) => {
-                if (item.kind === "text") {
-                  return (
-                    <div className="message-text-segment" key={item.segment.id}>
-                      <Suspense fallback={<div className="message-copy plain-text">{item.segment.content}</div>}>
-                        <MarkdownMessage content={item.segment.content} />
-                      </Suspense>
-                    </div>
-                  );
-                }
-                if (item.kind === "reasoning") {
-                  return (
-                    <div className="reasoning-block" key={item.reasoning.id}>
-                      <button
-                        aria-controls={`${item.reasoning.id}-content`}
-                        aria-expanded={Boolean(thinkingOpen[item.reasoning.id])}
-                        onClick={() => setThinkingOpen((current) => ({
-                          ...current,
-                          [item.reasoning.id]: !current[item.reasoning.id],
-                        }))}
-                      >
-                        <BrainCircuit size={13} />
-                        <span>{(message.reasonings?.length ?? 0) > 1 ? `推理 ${item.index + 1}` : "推理"}</span>
-                        <code title={item.reasoning.id}>{shortActionId(item.reasoning.id)}</code>
-                        {thinkingOpen[item.reasoning.id]
-                          ? <ChevronDown size={12} />
-                          : <ChevronRight size={12} />}
-                      </button>
-                      {thinkingOpen[item.reasoning.id] && (
-                        <p id={`${item.reasoning.id}-content`}>{item.reasoning.content}</p>
-                      )}
-                    </div>
-                  );
-                }
-                return (
-                  <ToolCallCard
-                    toolCall={item.toolCall}
-                    key={item.toolCall.id}
-                    onStop={isStreaming && (item.toolCall.status === "started" || item.toolCall.status === "running")
-                      ? () => void agent.cancelCommand()
-                      : undefined}
-                  />
-                );
-              })}
-              {message.role === "assistant"
-                && !message.content
-                && timeline.length === 0
-                && message.approvalState !== "pending"
-                && (message.status === "started" || message.status === "running") && (
-                  <div className="thinking-progress">
-                    <span className="thinking-pulse" />
-                    <span>助手正在规划下一步</span>
-                  </div>
-                )}
-              {message.approval && message.approvalState === "pending" && (
-                <div className="approval-call">
-                  <div className="approval-call-heading">
-                    <ShieldAlert size={14} />
-                    <span>助手请求执行</span>
-                    <small>{approvalResolving
-                      ? approvalPolicy === "reviewer" ? "审核模型评估中" : "正在自动放行"
-                      : message.approvalNote ? "需要人工处理" : "等待人工审批"}</small>
-                    <CopyAction
-                      className="approval-command-copy"
-                      label="复制命令"
-                      text={message.approval.command}
-                    />
-                  </div>
-                  <code>$ {message.approval.command}</code>
-                  <p>{message.approval.reason}</p>
-                  {message.approvalNote && <p className="approval-call-note">{message.approvalNote}</p>}
-                  {!approvalResolving && <div className="approval-call-actions">
-                    <button
-                      className="approval-confirm"
-                      disabled={agent.resolvingApprovalId === message.approval.id}
-                      onClick={() => void agent.resolveApproval(message.id, "approve")}
-                    >
-                      <Check size={12} />
-                      {agent.resolvingApprovalId === message.approval.id ? "提交中…" : "批准并继续"}
-                    </button>
-                    <button
-                      className="approval-reject"
-                      disabled={agent.resolvingApprovalId === message.approval.id}
-                      onClick={() => void agent.resolveApproval(message.id, "reject")}
-                    >
-                      <X size={12} />
-                      拒绝
-                    </button>
-                  </div>}
-                </div>
-              )}
-              {message.approvalState === "approved" && (
-                <div className="approval-dismissed"><Check size={12} />{message.approvalNote || "已批准，助手正在继续"}</div>
-              )}
-              {message.approvalState === "rejected" && (
-                <div className="approval-dismissed"><X size={12} />{message.approvalNote || "已拒绝该工具调用"}</div>
-              )}
-              {message.role === "assistant"
-                ? !hasTextTimeline && (
-                  <Suspense fallback={<div className="message-copy plain-text">{message.content}</div>}>
-                    <MarkdownMessage content={message.content} />
-                  </Suspense>
-                )
-                : <div className="message-copy plain-text">{message.content}</div>}
-              {message.role === "assistant" && message.status === "error" && (
-                <div className="ai-error-feedback" role="alert">
-                  <strong>请求失败</strong>
-                  <p>{message.error ?? "上次请求未完成，请检查模型配置或稍后重新发送。"}</p>
-                  {agent.retry?.messageId === message.id && <p className="ai-retry-countdown">
-                    {agent.retry.seconds} 秒后自动重试
-                  </p>}
-                  <div className="ai-error-actions">
-                    {agent.retry?.messageId === message.id && <button type="button" onClick={agent.cancelRetry}>取消自动重试</button>}
-                    <button
-                      type="button"
-                      disabled={agent.running || Boolean(input.trim()) || attachments.length > 0}
-                      title={input.trim() || attachments.length ? "请先处理输入框中已有的草稿" : "恢复原请求，编辑并核对后再发送"}
-                      onClick={() => editFailedRequest(message.id)}
-                    >重新编辑请求</button>
-                    <button type="button" onClick={() => { agent.cancelRetry(); onOpenSettings(); }}>检查助手设置</button>
-                  </div>
-                </div>
-              )}
-            </article>
-          );
-        })}
-      </div>
+        </div>
+      ) : (
+        <AiMessageList
+          key={messages[0].id}
+          messages={messages}
+          server={server}
+          agent={agent}
+          hidden={hidden}
+          hasDraft={hasDraft}
+          approvalPolicy={approvalPolicy}
+          stickToBottom={shouldStickToBottomRef}
+          onOpenRemotePath={openRemotePath}
+          onOpenSettings={onOpenSettings}
+          editFailedRequest={editFailedRequest}
+        />
+      )}
 
       <div className="ai-composer-wrap">
+        <AiRunStatus
+          message={statusMessage}
+          running={agent.running && agent.activeMessageId === statusMessage?.id}
+          stopping={agent.stopping}
+          compressing={agent.compressing}
+          resolvingApprovalId={agent.resolvingApprovalId}
+          hidden={hidden}
+        />
         {agent.pendingMessages.length > 0 && (
           <section className="ai-pending-queue" aria-label="待发送消息队列">
             <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
@@ -1066,7 +726,8 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
         {pasteNotice && <p className="composer-notice" role="status">{pasteNotice}</p>}
         <div className="composer-meta">
           <p className="sr-only" id={`ai-composer-hint-${session.id}`}>Enter {agent.running ? "排队" : "发送"} · Shift + Enter 换行</p>
-          <AiConversationStats messages={session.aiMessages} contextWindow={config.contextWindow} running={agent.running} hidden={hidden} />
+          <AiConversationStats messages={messages} contextWindow={config.contextWindow} running={agent.running} hidden={hidden}
+            compressionThreshold={config.autoCompressContext ? config.contextCompressionThreshold : undefined} />
         </div>
       </div>
     </aside>

@@ -6,6 +6,12 @@ sshStar is a compact Tauri desktop workspace for managing SSH servers. Each serv
 
 The desktop product, window title, and executable are named `sshStar` (`sshStar.exe` on Windows). Application data and credentials use the `com.sshstar.app` identifier. The Windows database is stored at `%APPDATA%/com.sshstar.app/sshStar.sqlite3`, and encryption keys and managed SSH private keys are stored at `~/.sshStar/`. The application starts with independent data and credentials under this identity.
 
+## Linux x86_64
+
+从 [GitHub Releases](https://github.com/1340896123/sshStart/releases/latest) 下载一种安装包。Ubuntu 或 Debian 使用 `sudo apt install ./sshStar_*_amd64.deb`，Fedora 使用 `sudo dnf install ./sshStar-*.x86_64.rpm`。使用 AppImage 时，先执行 `chmod +x sshStar_*_amd64.AppImage`，再启动该文件。v0.1.11 使用 Ubuntu 24.04 构建，需要 glibc 2.39 或更新版本。
+
+保存 SSH 密码、私钥口令和 AI 密钥需要桌面会话中已解锁的 Secret Service，例如 GNOME Keyring。Linux 版的校验值在 `SHA256SUMS-linux-x86_64.txt` 中。在下载目录运行 `sha256sum --check --ignore-missing SHA256SUMS-linux-x86_64.txt` 可校验已下载的安装包。
+
 ## Included
 
 - Server profiles grouped by environment, with password or private-key authentication
@@ -28,12 +34,24 @@ npm run tauri dev
 
 The browser-only preview is available with `npm run dev`. It uses interactive demo terminal, file, and AI data; native SSH, SFTP, system credentials, and remote AI tools require Tauri.
 
+## Windows 安装包与官网发布
+
+在 Windows x64 安装 Node.js 24、Rust stable MSVC、Visual Studio C++ 生成工具和 WebView2。在仓库根目录执行 `npm ci` 后，按需要选择命令。
+
+| 命令 | 结果 |
+| --- | --- |
+| `npm run build:win` | 构建一次桌面应用，将 NSIS EXE 和 MSI 安装包复制到根目录 `dist/`。 |
+| `npm run publish:win` | 自动运行 `build:win`，把本次 EXE 和 MSI 压缩为 ZIP，生成 SHA-256 校验文件并部署到 [官网](https://sshstar.123756.xyz/)。 |
+| `npm run publish:win -- -PackageOnly` | 执行相同构建和官网打包，生成本地文件后停止，不连接发布服务器。 |
+
+发布使用本机已有的 SSH 别名 `fwd`，需要能够通过 `ssh -o BatchMode=yes fwd` 登录并部署网站。详见[官网部署说明](website/README.md)。版本取自 `package.json`、`src-tauri/tauri.conf.json` 和 `src-tauri/Cargo.toml`，三个版本应保持一致。命令不会修改版本号或创建 GitHub Release。
+
 ## Build
 
 The independent product website lives in [`website/`](website/README.md). Run `npm run dev:website` for local development, `npm run build:website` to build it, and `npm run deploy:website` to publish it to the `fwd` SSH host. See the website README for dependency installation, release asset verification, and deployment details.
 
-The AI runtime uses [Rig 0.45](https://github.com/0xPlaygrounds/rig/releases/tag/v0.45.0).
-Rust 1.97.1 is required and selected by `rust-toolchain.toml`.
+The AI runtime uses [Rig 0.47.2](https://github.com/0xPlaygrounds/rig/releases/tag/v0.47.2).
+`rust-toolchain.toml` selects Rust stable. Run `rustup update stable` to update an existing installation.
 
 ```powershell
 npm run build
@@ -45,6 +63,14 @@ npm run tauri build
 AI settings accept endpoints implementing the OpenAI `chat/completions` schema and function tool calls. Providers that return `reasoning_content` are supported; otherwise sshStar requests a concise reasoning summary without exposing hidden chain-of-thought.
 
 In **Settings → 模型提供商**, the left tree groups models under their providers. Select a provider to edit its Base URL, API mode (Chat Completions or Responses), and API key on the right; select a model to edit its ID, available reasoning levels, and default level. Add models manually or from the provider's model list. The tree supports collapsing providers and arrow-key navigation. The AI assistant composer switches between configured providers, models, and reasoning levels, remembering the last selection for each model. Existing single-provider settings migrate automatically; provider keys remain in the system credential store and are included only in encrypted cloud sync.
+
+### 自动压缩上下文
+
+在 **设置 → Agent** 中按实际模型填写「最大上下文」。自动压缩默认开启，阈值可设为 1%–100%，默认 80%。例如最大上下文为 128,000 Token 时，默认在预计输入达到 102,400 Token 时触发。这个比例用于决定何时开始压缩，不能保证单条超长输入一定能放进模型窗口。
+
+每次发送消息或返回 SSH 命令结果前，sshStar 都会结合最近一次的输入用量和本次请求估算占用。达到阈值时，当前模型会在不调用 SSH 工具的情况下总结较早的记录。摘要会随会话保存，后续请求会复用它。原始聊天记录保持完整，关闭自动压缩后会恢复发送完整历史。
+
+生成摘要会额外消耗 Token。模型无法生成可用摘要时，助手会改用本地摘录。点击输入框下方的「上下文用量」可查看阈值和最近一次压缩方式。
 
 ## Cloud sync service contract
 
@@ -59,6 +85,8 @@ Cloud sync is intentionally backend-agnostic. Configure the API root in Settings
 - `PUT /sync/keys` with a bearer token and `{ "ciphertext": string, "updatedAt": number, "expectedUpdatedAt"?: number | null }`. When `expectedUpdatedAt` is supplied, return `409` if the current version differs.
 - `DELETE /sync/keys` with a bearer token to remove the encrypted key backup.
 - `DELETE /sync` with a bearer token to remove both snapshots.
+
+In **设置 → 云端同步 → 密钥文件同步**, enter the same passphrase (8–256 characters) on each device and select **同步密钥**. The desktop decrypts the existing backup, merges keys from both devices, uploads only if the backup changes, and restores missing local files. If two SSH keys share a name but differ, rename the local file and retry. When restoring a different account key, the desktop checks it against the cloud snapshot if one exists and keeps the previous key locally as `cloud.key.<id>.bak`. Restoring keys also refreshes application data.
 
 Application snapshot ciphertext uses a dedicated AES-256-GCM key stored at `~/.sshStar/cloud.key`; `~/.sshStar/sync.key` remains local to the device and encrypts its SQLite state. Key backups contain `cloud.key`, other managed `~/.sshStar/*.key` files, and private keys referenced by server and jump-host profiles, but never upload the device-local `sync.key`. Backups containing `sync.key` are rejected. Referenced keys are copied into the managed `~/.sshStar` directory, and synchronized profiles use portable key paths that resolve against each device's home directory. Key backups are independently encrypted with AES-256-GCM using a PBKDF2-SHA256 key derived from the user's custom passphrase. Neither encryption key nor passphrase is sent to the service. Authentication passwords should be hashed by the service and must not be stored as plaintext.
 

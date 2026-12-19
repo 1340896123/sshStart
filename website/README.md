@@ -15,7 +15,21 @@ npm run dev:website
 
 访问 http://127.0.0.1:4321/。也可以单独在 `website/` 执行 `npm ci` 和 `npm run dev`。
 
-## 安装包与构建
+## 从 Windows 直接发布
+
+在项目根目录运行 `npm run publish:win`。它会先执行 `npm run build:win`。如果只想在本机核对打包结果，可以使用 `npm run publish:win -- -PackageOnly`。无需提前构建，也无需先发布 GitHub Release。
+
+根目录 `dist/` 中的文件包括以下内容。
+
+- `sshStar_<版本>_x64-setup.exe` 和 `sshStar_<版本>_x64_en-US.msi` 来自同一个 Windows x64 程序。
+- `sshStar_<版本>_windows_x64.zip` 只包含上述两个安装包。
+- `release.json` 和 `SHA256SUMS.txt` 记录本次文件的名称、大小及 SHA-256 校验值。
+
+发布时，官网从 `dist/release.json` 读取版本和文件信息，使用本次构建的三个下载文件。原有的 `website/src/release.json` 和 GitHub 下载缓存保持不变。生成的站点位于 `website/dist/`，完整部署包位于 `output/website-deploy/`。可运行 `npm run preview:website` 本地检查。
+
+正常发布会通过 SSH 和 SCP 部署至下文的 `fwd` 主机。发布机须具备 OpenSSH、tar 和可用的非交互式 SSH 登录配置，远端账号须有权限更新官网目录及 Caddy 配置。可通过 `npm run publish:win -- -SshHost <SSH别名>` 指定同一台官网服务器的其他 SSH 别名。远端校验安装包及 ZIP 内容后切换网站，脚本随后从官网重新下载 ZIP 并核对 SHA-256。若最后一步失败，请先检查线上版本和网络，此时站点可能已经切换。
+
+## 从 GitHub Release 同步与构建
 
 ```powershell
 npm --prefix website run release:sync

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { AlertCircle, BrainCircuit, Check, CircleStop, Clock3, LoaderCircle, MessageSquare, ShieldAlert, TerminalSquare } from "lucide-react";
 import type { AiMessage } from "../types";
 
@@ -6,13 +6,14 @@ interface Props {
   message?: AiMessage;
   running: boolean;
   stopping: boolean;
+  compressing: boolean;
   resolvingApprovalId?: string;
   hidden: boolean;
 }
 
 const isActive = (status: string) => status === "started" || status === "running";
 
-function activityFor({ message, running, stopping, resolvingApprovalId }: Props) {
+function activityFor({ message, running, stopping, compressing, resolvingApprovalId }: Props) {
   if (!message) return { phase: "idle", label: "待命", detail: "等待任务", Icon: Clock3, announcement: "" };
   if (message.status === "error") {
     const detail = message.error || "本轮请求未完成";
@@ -24,6 +25,7 @@ function activityFor({ message, running, stopping, resolvingApprovalId }: Props)
     if (message.status === "cancelled") return { phase: "cancelled", label: "已停止", detail: "本轮任务已停止", Icon: CircleStop, announcement: "助手已停止。" };
     return { phase: "interrupted", label: "未完成", detail: "上次任务未完成", Icon: AlertCircle, announcement: "上次助手任务未完成。" };
   }
+  if (compressing) return { phase: "compressing", label: "压缩上下文", detail: "正在整理较早的对话与命令结果", Icon: LoaderCircle, announcement: "正在压缩上下文。" };
   if (message.approvalState === "pending" && message.approval) {
     const resolving = resolvingApprovalId === message.approval.id;
     return {
@@ -35,11 +37,13 @@ function activityFor({ message, running, stopping, resolvingApprovalId }: Props)
     };
   }
   const tools = message.toolCalls ?? [];
-  const activeTool = [...tools].reverse().find((tool) => isActive(tool.status));
+  const activeTool = tools.reduceRight<(typeof tools)[number] | undefined>(
+    (active, tool) => active ?? (isActive(tool.status) ? tool : undefined), undefined,
+  );
   if (activeTool) return { phase: "executing", label: "执行中", detail: activeTool.command, Icon: TerminalSquare, announcement: `助手正在执行任务：${activeTool.command}` };
-  const lastToolSequence = Math.max(-1, ...tools.map((tool) => tool.sequence));
-  const textSequence = Math.max(-1, ...(message.textSegments ?? []).map((segment) => segment.sequence));
-  const reasoningSequence = Math.max(-1, ...(message.reasonings ?? []).map((reasoning) => reasoning.sequence));
+  const lastToolSequence = tools.reduce((max, tool) => Math.max(max, tool.sequence), -1);
+  const textSequence = message.textSegments?.reduce((max, segment) => Math.max(max, segment.sequence), -1) ?? -1;
+  const reasoningSequence = message.reasonings?.reduce((max, reasoning) => Math.max(max, reasoning.sequence), -1) ?? -1;
   if (textSequence > Math.max(lastToolSequence, reasoningSequence)) {
     return { phase: "responding", label: "回复中", detail: "正在生成回复", Icon: MessageSquare, announcement: "助手正在生成回复。" };
   }
@@ -55,7 +59,7 @@ const formatElapsed = (milliseconds: number) => {
   return `${String(minutes).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
 };
 
-export function AiRunStatus(props: Props) {
+export const AiRunStatus = memo(function AiRunStatus(props: Props) {
   const { message, running, hidden } = props;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -68,7 +72,7 @@ export function AiRunStatus(props: Props) {
   const activity = activityFor(props);
   const elapsed = message ? Math.max(0, (running ? now : message.completedAt ?? message.updatedAt) - message.createdAt) : 0;
   return (
-    <div className="ai-run-status" data-state={activity.phase} role="group" aria-label="助手运行状态">
+    <div className={`ai-run-status${activity.phase === "idle" ? " sr-only" : ""}`} data-state={activity.phase} role="group" aria-label="助手运行状态">
       <span className="sr-only ai-status" role="status" aria-live="polite" aria-atomic="true">{hidden ? "" : activity.announcement}</span>
       <span className="ai-run-status-icon" aria-hidden="true"><activity.Icon size={15} /></span>
       <div className="ai-run-status-copy">
@@ -81,4 +85,4 @@ export function AiRunStatus(props: Props) {
       </span>}
     </div>
   );
-}
+});

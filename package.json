@@ -1,11 +1,13 @@
 {
   "name": "sshstar",
   "private": true,
-  "version": "0.1.10",
+  "version": "0.1.11",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 build",
+    "publish:win": "npm run build:win && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 publish",
     "test:sync": "node --experimental-test-module-mocks --test test/cloudSync*.test.mjs",
     "test:ai": "node --experimental-test-module-mocks --test test/ai*.test.mjs",
     "test:files": "node --experimental-test-module-mocks --test test/fileEditor.test.mjs test/monacoTheme.test.mjs",
@@ -24,8 +26,10 @@
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
+    "@tanstack/react-virtual": "^3.14.34",
     "@tauri-apps/api": "^2.8.0",
     "@tauri-apps/plugin-dialog": "^2.4.0",
+    "@tauri-apps/plugin-opener": "~2.5.5",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^5.5.0",
     "lucide-react": "^0.468.0",

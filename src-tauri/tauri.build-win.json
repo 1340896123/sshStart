@@ -1,0 +1,6 @@
+{
+  "build": {
+    "beforeBuildCommand": "npm run build -- --outDir src-tauri/target/windows-frontend",
+    "frontendDist": "target/windows-frontend"
+  }
+}

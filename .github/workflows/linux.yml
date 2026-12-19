@@ -1,0 +1,137 @@
+name: Linux packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag
+        required: true
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.head_commit.message, 'chore(release): build Linux v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+      NO_STRIP: 'true'
+      # Older release tags only enabled the Windows credential store.
+      KEYRING_FEATURES: keyring/sync-secret-service,keyring/crypto-rust
+    steps:
+      - name: Select an existing version tag
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          subject="${MESSAGE%%$'\n'*}"
+          tag=${INPUT_TAG:-${subject#chore(release): build Linux }}
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install Linux build and desktop test dependencies
+        run: |
+          test "$(node -p 'require("./src-tauri/tauri.conf.json").version')" = "$VERSION"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev patchelf rpm libfuse2t64 \
+            xvfb xauth xdotool dbus-x11 gnome-keyring fonts-noto-cjk
+          rustup update stable --no-self-update
+          npm ci
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target/release/deps
+            src-tauri/target/release/build
+            src-tauri/target/release/.fingerprint
+          key: sshstar-linux-x64-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            sshstar-linux-x64-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}-
+      - name: Compile sshStar and package DEB and RPM
+        run: |
+          npm run tauri build -- --features "$KEYRING_FEATURES" --bundles deb,rpm
+          git rev-parse HEAD
+          ldd src-tauri/target/release/sshStar
+          mkdir packages
+          cp src-tauri/target/release/bundle/deb/*.deb "packages/sshStar_${VERSION}_amd64.deb"
+          cp src-tauri/target/release/bundle/rpm/*.rpm "packages/sshStar-${VERSION}-1.x86_64.rpm"
+          test "$(dpkg-deb -f packages/*.deb Architecture)" = amd64
+          test "$(dpkg-deb -f packages/*.deb Version)" = "$VERSION"
+          test "$(rpm -qp --qf '%{ARCH}:%{VERSION}' packages/*.rpm)" = "x86_64:$VERSION"
+          dpkg-deb -I packages/*.deb
+          rpm -qpR packages/*.rpm
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-matched-key == ''
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target/release/deps
+            src-tauri/target/release/build
+            src-tauri/target/release/.fingerprint
+          key: sshstar-linux-x64-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}-${{ github.run_id }}
+      - name: Test the installed app and the desktop credential store
+        run: |
+          sudo apt-get install -y ./packages/*.deb
+          bin=$(command -v sshStar)
+          test -x "$bin"
+          export bin
+          dbus-run-session -- xvfb-run -a bash -euxo pipefail <<'TEST'
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets
+          export LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1
+          "$bin" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          timeout 45 xdotool search --sync --onlyvisible --name '^sshStar$'
+          sleep 5
+          kill -0 "$pid"
+          test -s "${XDG_DATA_HOME:-$HOME/.local/share}/com.sshstar.app/sshStar.sqlite3"
+          test -s "$HOME/.sshStar/sync.key"
+          kill "$pid"
+          trap - EXIT
+          cargo test --manifest-path src-tauri/Cargo.toml --release --lib --features "$KEYRING_FEATURES" -- stores_and_reads_namespaced_server_secrets removes_saved_ai_key_from_keyring
+          TEST
+      - name: Build AppImage from the same application
+        run: |
+          npm run tauri bundle -- --features "$KEYRING_FEATURES" --bundles appimage
+          cp src-tauri/target/release/bundle/appimage/*.AppImage "packages/sshStar_${VERSION}_amd64.AppImage"
+          chmod +x packages/*.AppImage
+          LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- xvfb-run -a bash -e <<'TEST'
+          packages/*.AppImage &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          timeout 60 xdotool search --sync --onlyvisible --name '^sshStar$'
+          sleep 5
+          kill -0 "$pid"
+          TEST
+          cd packages
+          sha256sum *.deb *.rpm *.AppImage | tee SHA256SUMS-linux-x86_64.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-x86_64
+          path: |
+            packages/*
+            src-tauri/Cargo.lock
+          if-no-files-found: error
+          compression-level: 0

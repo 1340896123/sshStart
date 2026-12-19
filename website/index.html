@@ -512,7 +512,7 @@
             ><span class="latest-tag">最新版本</span
             ><time datetime="{{RELEASE_DATE}}">{{RELEASE_DATE}}</time>
           </div>
-          <h3>让每一次 AI 调用都更透明。</h3>
+          <h3>查看 AI 调用详情，管理会话与任务。</h3>
           <ul>
             <li>查看会话轮次、工具耗时、首 token 延迟和输出速度。</li>
             <li>实时了解 Token 用量、缓存命中率和上下文占用。</li>
@@ -523,7 +523,7 @@
             class="text-link"
             target="_blank"
             rel="noopener noreferrer"
-            >阅读完整更新日志<svg aria-hidden="true" class="icon">
+            >查看版本记录<svg aria-hidden="true" class="icon">
               <use href="#i-arrow" /></svg
           ></a>
         </article>
@@ -551,6 +551,9 @@
             >MSI 安装包（{{MSI_SIZE}}）<svg aria-hidden="true" class="icon">
               <use href="#i-external" /></svg
           ></a>
+          <!-- zip:start -->
+          <a href="{{ZIP_URL}}" download>ZIP 压缩包（EXE + MSI，{{ZIP_SIZE}}）</a>
+          <!-- zip:end -->
         </div>
         <div class="checksum-actions">
           <a href="/downloads/SHA256SUMS.txt" download>下载 SHA-256 校验文件</a
@@ -560,7 +563,7 @@
             >复制 EXE 校验值</button
           ><span>·</span
           ><a href="{{RELEASE_URL}}" target="_blank" rel="noopener noreferrer"
-            >GitHub 备用下载</a
+            >{{RELEASE_LINK}}</a
           >
         </div>
         <span id="copy-status" class="copy-status" role="status"></span>
@@ -596,7 +599,7 @@
             </summary>
             <p>
               当前发布 Windows x64 安装包，面向 Windows 10 / 11，提供 EXE 与 MSI
-              两种格式。其他平台暂无官方发布包，请以 GitHub Releases 为准。
+              两种格式。Linux 安装包可从 GitHub Releases 下载。
             </p>
           </details>
           <details>

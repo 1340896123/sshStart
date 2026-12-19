@@ -13,6 +13,27 @@ const intervalDuration = (intervals: Array<[number, number]>, start: number, end
   return duration;
 };
 
+// Finished replies never mutate. Reuse their interval calculations as more
+// tokens arrive, but keep measuring the duration of unfinished commands.
+const finishedDurations = new WeakMap<AiMessage, { total: number; duringGeneration: number }>();
+
+function toolDurations(message: AiMessage, start: number, end: number) {
+  const cached = finishedDurations.get(message);
+  if (cached) return cached;
+  const intervals = (message.toolCalls ?? []).map((tool): [number, number] => [
+    tool.startedAt,
+    tool.completedAt ?? (tool.status === "running" || tool.status === "started" ? end : tool.updatedAt),
+  ]);
+  const durations = {
+    total: intervalDuration(intervals, start, end),
+    duringGeneration: message.completedAt !== undefined && message.firstTokenAt !== undefined && message.lastTokenAt !== undefined
+      ? intervalDuration(intervals, message.firstTokenAt, message.lastTokenAt)
+      : 0,
+  };
+  if (message.completedAt !== undefined) finishedDurations.set(message, durations);
+  return durations;
+}
+
 export function conversationStatistics(messages: AiMessage[], now = Date.now()) {
   const rounds = messages.filter((message) => message.role === "assistant");
   let steps = 0;
@@ -26,25 +47,21 @@ export function conversationStatistics(messages: AiMessage[], now = Date.now()) 
   for (const message of rounds) {
     const end = message.completedAt ?? (message.status === "running" || message.status === "started" ? now : message.updatedAt);
     const start = message.runStartedAt ?? message.createdAt;
-    const intervals = (message.toolCalls ?? []).map((tool): [number, number] => [
-      tool.startedAt,
-      tool.completedAt ?? (tool.status === "running" || tool.status === "started" ? end : tool.updatedAt),
-    ]);
-    steps += intervals.length;
-    const tools = intervalDuration(intervals, start, end);
-    toolMs += tools;
+    steps += message.toolCalls?.length ?? 0;
+    const tools = toolDurations(message, start, end);
+    toolMs += tools.total;
     if (Number.isFinite(message.runStartedAt) && end >= start) {
       measuredRounds += 1;
-      modelMs += Math.max(0, end - start - tools);
+      modelMs += Math.max(0, end - start - tools.total);
       if (message.firstTokenAt !== undefined && message.firstTokenAt >= start && message.firstTokenAt <= end) {
         ttftSamples += 1;
         ttftMs += message.firstTokenAt - start;
         if (message.completedAt !== undefined && message.usage?.available && message.lastTokenAt !== undefined) {
-          const duration = message.lastTokenAt - message.firstTokenAt
-            - intervalDuration(intervals, message.firstTokenAt, message.lastTokenAt);
-          if (duration > 0 && message.usage.outputTokens > 0) {
+          const duration = message.lastTokenAt - message.firstTokenAt - tools.duringGeneration;
+          const replyTokens = message.usage.outputTokens - (message.usage.summaryOutputTokens ?? 0);
+          if (duration > 0 && replyTokens > 0) {
             generationMs += duration;
-            generatedTokens += message.usage.outputTokens;
+            generatedTokens += replyTokens;
           }
         }
       }

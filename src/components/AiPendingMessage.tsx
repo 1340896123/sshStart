@@ -17,7 +17,11 @@ export function AiPendingMessage({ message, stopping, onEdit, onSave, onCancel, 
   const [content, setContent] = useState(message.content);
   const editButtonRef = useRef<HTMLButtonElement>(null);
   const hintId = useId();
-  const label = message.content || "附件消息";
+  const attachmentNames = message.attachments.map((attachment) => attachment.name);
+  const text = message.content || attachmentNames.join("、");
+  const previewPrefix = text.match(/^.{0,160}/su)?.[0] ?? "";
+  const preview = previewPrefix.length < text.length ? `${previewPrefix.trimEnd()}…` : text;
+  const label = message.content ? preview : "附件消息";
   const returnFocus = () => window.requestAnimationFrame(() => {
     if (editButtonRef.current) editButtonRef.current.focus();
     else onFocusComposer();
@@ -44,7 +48,7 @@ export function AiPendingMessage({ message, stopping, onEdit, onSave, onCancel, 
             event.currentTarget.form?.requestSubmit();
           }
         }} />
-      {message.attachments.length > 0 && <p className="ai-pending-edit-attachments" title={message.attachments.map((attachment) => attachment.name).join("、")}>
+      {message.attachments.length > 0 && <p className="ai-pending-edit-attachments" title={attachmentNames.join("、")}>
         保留 {message.attachments.length} 个附件
       </p>}
       <div className="ai-pending-edit-actions">
@@ -53,16 +57,18 @@ export function AiPendingMessage({ message, stopping, onEdit, onSave, onCancel, 
         <button className="ai-pending-save" type="submit" aria-label="保存编辑" disabled={!content.trim() && !message.attachments.length}>保存</button>
       </div>
     </form> : <>
-      <ListPlus size={13} aria-hidden="true" />
-      <div className="ai-pending-copy" title={`${message.content}\n${message.attachments.map((attachment) => attachment.name).join(" · ")}\n${message.config.model} · ${message.config.reasoningEffort}`}>
-        <strong>{message.content || message.attachments.map((attachment) => attachment.name).join("、")}</strong>
+      <div className="ai-pending-copy" title={`${preview}\n${attachmentNames.join(" · ")}\n${message.config.model} · ${message.config.reasoningEffort}`}>
+        <ListPlus size={13} aria-hidden="true" />
+        <strong>{preview}</strong>
       </div>
-      <button className="ai-pending-text-action" type="button" title="优先处理这条消息" aria-label={`引导：${label}`} disabled={stopping}
-        onClick={() => onGuide(message.id)}><CornerUpLeft size={12} aria-hidden="true" /><span>引导</span></button>
-      <button className="ai-pending-text-action" ref={editButtonRef} type="button" title="编辑这条排队消息" aria-label={`编辑：${label}`}
-        onClick={() => { if (onEdit(message.id)) setContent(message.content); }}><Pencil size={12} aria-hidden="true" /><span>编辑</span></button>
-      <button type="button" title="移除待发送消息" aria-label={`移除待发送消息：${label}`}
-        onClick={() => onRemove(message.id)}><Trash2 size={12} aria-hidden="true" /></button>
+      <div className="ai-pending-actions">
+        <button className="ai-pending-text-action" type="button" title="优先处理这条消息" aria-label={`引导：${label}`} disabled={stopping}
+          onClick={() => onGuide(message.id)}><CornerUpLeft size={12} aria-hidden="true" /><span>引导</span></button>
+        <button className="ai-pending-text-action" ref={editButtonRef} type="button" title="编辑这条排队消息" aria-label={`编辑：${label}`}
+          onClick={() => { if (onEdit(message.id)) setContent(message.content); }}><Pencil size={12} aria-hidden="true" /><span>编辑</span></button>
+        <button type="button" title="移除待发送消息" aria-label={`移除待发送消息：${label}`}
+          onClick={() => onRemove(message.id)}><Trash2 size={12} aria-hidden="true" /></button>
+      </div>
     </>}
   </li>;
 }

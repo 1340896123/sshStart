@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type MouseEvent } from "react";
+import { memo, useEffect, useId, useRef, useState, type MouseEvent } from "react";
 import { CircleGauge, Database } from "lucide-react";
 import { conversationStatistics } from "../ai/statistics";
 import type { AiMessage, AiTokenUsage } from "../types";
@@ -6,6 +6,7 @@ import type { AiMessage, AiTokenUsage } from "../types";
 interface Props {
   messages: AiMessage[];
   contextWindow: number;
+  compressionThreshold?: number;
   running: boolean;
   hidden: boolean;
 }
@@ -25,7 +26,7 @@ const duration = (milliseconds?: number) => {
   return `${hours ? `${hours}小时` : ""}${minutes}分${seconds % 60}秒`;
 };
 
-export function AiConversationStats({ messages, contextWindow, running, hidden }: Props) {
+export const AiConversationStats = memo(function AiConversationStats({ messages, contextWindow, compressionThreshold, running, hidden }: Props) {
   const [detail, setDetail] = useState<Detail>();
   const [now, setNow] = useState(Date.now);
   const controlRef = useRef<HTMLDivElement>(null);
@@ -51,6 +52,9 @@ export function AiConversationStats({ messages, contextWindow, running, hidden }
   const cacheRate = usage.inputTokens > 0 ? Math.min(100, Math.round(usage.cachedTokens / usage.inputTokens * 100)) : 0;
   const uncachedInputTokens = Math.max(0, usage.inputTokens - usage.cachedTokens);
   const contextPercent = usage.available && contextWindow > 0 ? Math.round(usage.contextTokens / contextWindow * 100) : undefined;
+  const latestSummary = detail === "context" && compressionThreshold
+    ? messages.reduceRight<AiMessage["contextSummary"]>((found, message) => found ?? message.contextSummary, undefined)
+    : undefined;
   const contextParts = [
     { key: "system", label: "系统提示词", tokens: usage.contextBreakdown?.systemPromptTokens },
     { key: "tools", label: "工具定义", tokens: usage.contextBreakdown?.toolDefinitionTokens },
@@ -148,9 +152,11 @@ export function AiConversationStats({ messages, contextWindow, running, hidden }
               <dt><span className={`context-${part.key}`} />{part.label}</dt>
               <dd>{part.tokens === undefined ? "--" : `~${compactCount(part.tokens)}`}</dd>
             </div>)}
+            <div><dt>自动压缩阈值</dt><dd>{compressionThreshold ? `${compressionThreshold}%` : "已关闭"}</dd></div>
+            {latestSummary && <div><dt>最近一次压缩</dt><dd>{latestSummary.local ? "本地摘录" : "模型摘要"}</dd></div>}
           </dl>
         </>}
       </section>}
     </div>
   );
-}
+});

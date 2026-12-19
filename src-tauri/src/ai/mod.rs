@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod cache_tests;
 mod compat;
+mod compression;
 mod context;
 pub(crate) mod import;
 mod policy;
@@ -11,6 +12,7 @@ mod transport;
 pub(crate) use runtime::AiRuntimeState;
 
 use self::{
+    compression::{ContextCompactor, ContextState, ContextSummary},
     context::{AiContextBreakdown, ContextEstimate},
     policy::AiApprovalPolicy,
     runtime::{AiAgentEventKind, EventSink, RunHook},
@@ -19,7 +21,7 @@ use self::{
 use super::{read_secret, ServerProfile};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rig::{
-    catalog::Sampling,
+    catalog::{ChatTools, Sampling},
     completion::{Effort, GenerationOptions, Reasoning, Usage},
     message::{AssistantContent, AssistantMessage, Message, ToolResult, UserContent},
     operation::Completion,
@@ -124,21 +126,17 @@ fn validate_tool_calling(
     let Some(spec) = model.spec() else {
         return Ok(());
     };
-    if spec.compat.chat_tools_need_reasoning_off {
-        if spec.reasoning.can_disable() == Some(false) {
-            return Err(format!(
-                "模型 {} 的 Chat Completions 仅支持不带工具的请求；使用 SSH 工具请将 API 模式切换为 Responses",
-                spec.id,
-            ));
-        }
-        if effort != AiReasoningEffort::None {
-            return Err(format!(
-                "模型 {} 在 Chat Completions 下调用工具需要将推理强度设为 none；如需推理与工具一起使用，请切换为 Responses",
-                spec.id,
-            ));
-        }
+    match spec.compat.chat_tools {
+        Some(ChatTools::Never) => Err(format!(
+            "模型 {} 的 Chat Completions 仅支持不带工具的请求；使用 SSH 工具请将 API 模式切换为 Responses",
+            spec.id,
+        )),
+        Some(ChatTools::ReasoningOff) if effort != AiReasoningEffort::None => Err(format!(
+            "模型 {} 在 Chat Completions 下调用工具需要将推理强度设为 none；如需推理与工具一起使用，请切换为 Responses",
+            spec.id,
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -155,6 +153,12 @@ pub(crate) struct AiConfig {
     reasoning_effort: AiReasoningEffort,
     #[serde(default)]
     reviewer_model: String,
+    #[serde(default = "default_context_window")]
+    context_window: u64,
+    #[serde(default = "default_auto_compress")]
+    auto_compress_context: bool,
+    #[serde(default = "default_compression_threshold")]
+    context_compression_threshold: u8,
     #[serde(default = "default_max_output_tokens")]
     max_output_tokens: u32,
     #[serde(default = "default_temperature")]
@@ -223,6 +227,8 @@ pub(crate) struct AiTokenUsage {
     available: bool,
     input_tokens: u64,
     output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_output_tokens: Option<u64>,
     total_tokens: u64,
     cached_tokens: u64,
     reasoning_tokens: u64,
@@ -238,6 +244,7 @@ impl AiTokenUsage {
             available: usage.is_reported(),
             input_tokens: usage.input_tokens.unwrap_or(0),
             output_tokens: usage.output_tokens.unwrap_or(0),
+            summary_output_tokens: None,
             total_tokens: usage.total_tokens.unwrap_or(0),
             cached_tokens: usage.cached_input_tokens.unwrap_or(0),
             reasoning_tokens: usage.reasoning_tokens.unwrap_or(0),
@@ -262,6 +269,8 @@ pub(crate) struct AiRunResult {
     reasoning: Option<String>,
     usage: AiTokenUsage,
     model_messages: Vec<Message>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_summary: Option<ContextSummary>,
 }
 
 #[derive(Debug)]
@@ -400,6 +409,7 @@ pub(crate) async fn run_ai_agent(
     allow_tools: bool,
     run_id: String,
     conversation_id: Option<String>,
+    context: Option<ContextState>,
     approval_policy: Option<AiApprovalPolicy>,
 ) -> Result<AiRunResult, String> {
     validate_config(&config)?;
@@ -425,6 +435,7 @@ pub(crate) async fn run_ai_agent(
                 messages,
                 allow_tools,
                 conversation_id.as_deref(),
+                context,
                 approval_policy.clone(),
                 command_control.clone(),
             )
@@ -441,6 +452,7 @@ pub(crate) async fn run_ai_agent(
                 messages,
                 allow_tools,
                 conversation_id.as_deref(),
+                context,
                 approval_policy,
                 command_control,
             )
@@ -512,6 +524,7 @@ async fn run_with_model<M>(
     messages: Vec<AiInputMessage>,
     allow_tools: bool,
     conversation_id: Option<&str>,
+    context: Option<ContextState>,
     approval_policy: watch::Receiver<AiApprovalPolicy>,
     command_control: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<crate::command::CommandControl>>>,
@@ -549,6 +562,13 @@ where
         String::new()
     };
     let context_estimate = ContextEstimate::new(&preamble, &tool_definitions);
+    let progress = sink.clone();
+    let compactor = ContextCompactor::new(
+        model.clone(),
+        config,
+        context.unwrap_or_default(),
+        move |event| progress.emit(event),
+    );
     let agent = agent_builder(
         model,
         config.temperature as f64,
@@ -572,6 +592,7 @@ where
         .prompt(prompt)
         .history(history)
         .max_turns(config.tools.max_tool_rounds.max(1) as usize)
+        .add_hook(compactor.clone())
         .add_hook(hook)
         .stream();
     let mut content = String::new();
@@ -646,12 +667,15 @@ where
                 context_tokens = call.usage.input_tokens.unwrap_or(0);
                 usage += call.usage;
                 requests = requests.saturating_add(1);
-                let snapshot = AiTokenUsage::from_rig(usage, requests, context_tokens)
+                let snapshot = compactor
+                    .usage(usage, requests, context_tokens)
+                    .await
                     .with_context_breakdown(context_estimate);
                 sink.emit(AiAgentEventKind::Usage {
                     available: snapshot.available,
                     input_tokens: snapshot.input_tokens,
                     output_tokens: snapshot.output_tokens,
+                    summary_output_tokens: snapshot.summary_output_tokens,
                     total_tokens: snapshot.total_tokens,
                     cached_tokens: snapshot.cached_tokens,
                     reasoning_tokens: snapshot.reasoning_tokens,
@@ -686,9 +710,12 @@ where
     Ok(AiRunResult {
         content,
         reasoning: (!reasoning.trim().is_empty()).then(|| reasoning.trim().to_string()),
-        usage: AiTokenUsage::from_rig(usage, requests, context_tokens)
+        usage: compactor
+            .usage(usage, requests, context_tokens)
+            .await
             .with_context_breakdown(context_estimate),
         model_messages,
+        context_summary: compactor.new_summary().await,
     })
 }
 
@@ -916,6 +943,9 @@ fn validate_config(config: &AiConfig) -> Result<(), String> {
     if config.model.trim().is_empty() {
         return Err("AI 模型不能为空".to_string());
     }
+    if config.context_window == 0 || !(1..=100).contains(&config.context_compression_threshold) {
+        return Err("最大上下文必须为正整数，自动压缩阈值必须在 1% 到 100% 之间".to_string());
+    }
     if config.max_output_tokens < 256 {
         return Err("输出长度需不小于 256".to_string());
     }
@@ -923,6 +953,18 @@ fn validate_config(config: &AiConfig) -> Result<(), String> {
         return Err("温度需在 0–2 之间".to_string());
     }
     Ok(())
+}
+
+fn default_context_window() -> u64 {
+    1_000_000
+}
+
+fn default_auto_compress() -> bool {
+    true
+}
+
+fn default_compression_threshold() -> u8 {
+    80
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -970,6 +1012,9 @@ mod tests {
         let config: AiConfig = serde_json::from_value(serde_json::json!({
             "endpoint": "https://example.test/v1", "apiKey": "", "model": "custom-model", "systemPrompt": ""
         })).expect("legacy config should deserialize");
+        assert!(config.auto_compress_context);
+        assert_eq!(config.context_window, 1_000_000);
+        assert_eq!(config.context_compression_threshold, 80);
         assert_eq!(config.reasoning_effort, AiReasoningEffort::Auto);
         assert_eq!(config.reasoning_effort.reasoning(), None);
     }
