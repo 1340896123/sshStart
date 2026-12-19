@@ -75,7 +75,7 @@ import {
   type CloudSyncProgress,
   type ServerKeyPathUpdate,
 } from "./storage";
-import { changeAiModelSettings, DEFAULT_AI_CONFIG, normalizeAiConfig, stripAiConfigSecrets } from "./types";
+import { DEFAULT_AI_CONFIG, normalizeAiConfig, stripAiConfigSecrets } from "./types";
 import type { GroupMoveTarget, ServerDropPosition } from "./serverGroups";
 import type { AiConfig, ServerProfile, SessionState, TransferProgressEvent, TransferRequest, TransferTask } from "./types";
 import type { ServerImportDraft, ServerImportSummary } from "./serverImportExport";
@@ -1466,11 +1466,7 @@ export default function App() {
                     <AiPane
                       session={session}
                       server={server}
-                      config={aiConfig}
-                      onModelSettingsChange={(patch) => {
-                        setAiConfig((current) => changeAiModelSettings(current, patch));
-                        markSyncChange({ aiConfig: true });
-                      }}
+                      defaultConfig={aiConfig}
                       hidden={!aiOpen}
                       onUpdate={(patch) => updateSession(session.id, patch)}
                       onOpenSettings={() => setSettingsOpen(true)}

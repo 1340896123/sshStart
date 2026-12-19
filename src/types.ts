@@ -479,6 +479,27 @@ export function changeAiModelSettings(config: AiConfig, patch: Partial<AiModelSe
   }) });
 }
 
+// 只套用会话里选过的模型和思考强度，地址、密钥等始终从最新设置读取。
+export function resolveAiConversationConfig(defaults: AiConfig, selections: AiModelSettings[]): AiConfig {
+  if (!selections.length) return defaults;
+  const providers = defaults.providers.map((provider) => {
+    const saved = selections.filter((item) => item.providerId === provider.id);
+    if (!saved.length) return provider;
+    const selected = saved.find((item) => provider.models.some((model) => model.id === item.model));
+    return {
+      ...provider,
+      selectedModelId: selected?.model ?? provider.selectedModelId,
+      models: provider.models.map((model) => {
+        const choice = saved.find((item) => item.model === model.id);
+        return choice ? { ...model, reasoningEffort: choice.reasoningEffort } : model;
+      }),
+    };
+  });
+  const selectedProviderId = providers.find((provider) => provider.id === selections[0].providerId)?.id
+    ?? defaults.selectedProviderId;
+  return normalizeAiConfig({ ...defaults, providers, selectedProviderId });
+}
+
 export function stripAiConfigSecrets(config: AiConfig): AiConfigInput {
   const { apiKey: _apiKey, ...rest } = config;
   return { ...rest, providers: config.providers.map(({ apiKey: _key, ...provider }) => provider) };

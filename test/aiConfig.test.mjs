@@ -10,7 +10,7 @@ registerHooks({
     return url === configUrl ? { ...loaded, source: `import.meta.env = {};\n${loaded.source}` } : loaded;
   },
 });
-const { DEFAULT_AI_CONFIG, normalizeAiConfig, changeAiModelSettings, createAiProviderModel, stripAiConfigSecrets } = await import(configUrl);
+const { DEFAULT_AI_CONFIG, normalizeAiConfig, changeAiModelSettings, createAiProviderModel, resolveAiConversationConfig, stripAiConfigSecrets } = await import(configUrl);
 
 test("custom prompts and explicit tool settings survive normalization", () => {
   const result = normalizeAiConfig({ systemPrompt: "仅管理测试服务器", tools: { executeCommand: false } });
@@ -79,6 +79,35 @@ test("removed providers and models fall back to valid selections and unsupported
   assert.equal(next.model, "shared-model");
   assert.equal(next.reasoningEffort, "medium");
   assert.equal(changeAiModelSettings(next, { reasoningEffort: "xhigh" }).reasoningEffort, "medium");
+});
+
+test("conversation selections use current provider credentials without changing global defaults", () => {
+  const defaults = multiProviderConfig();
+  const saved = [{ providerId: "second", model: "shared-model", reasoningEffort: "auto" }];
+  const selected = resolveAiConversationConfig(defaults, saved);
+  assert.equal(selected.apiKey, "second-key");
+  assert.equal(selected.reasoningEffort, "auto");
+  assert.deepEqual(defaults, multiProviderConfig());
+  assert.equal(resolveAiConversationConfig(defaults, []), defaults);
+
+  const provider = defaults.providers[1];
+  provider.apiKey = "replacement-key";
+  provider.endpoint = "https://updated.example/v1";
+  provider.models[0].reasoningEfforts = ["medium"];
+  const restored = resolveAiConversationConfig(defaults, saved);
+  assert.equal(restored.apiKey, "replacement-key");
+  assert.equal(restored.endpoint, provider.endpoint);
+  assert.equal(restored.reasoningEffort, "medium");
+});
+
+test("removed conversation models and providers fall back without applying effort to another model", () => {
+  const defaults = multiProviderConfig();
+  for (const missing of [
+    { providerId: "first", model: "deleted-model", reasoningEffort: "low" },
+    { providerId: "deleted-provider", model: "shared-model", reasoningEffort: "low" },
+  ]) {
+    assert.deepEqual(resolveAiConversationConfig(defaults, [missing]), defaults);
+  }
 });
 
 test("persisted configs omit every key and restore keys only for matching provider IDs", () => {

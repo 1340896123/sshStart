@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { Check, ChevronDown, Search } from "lucide-react";
+import { Check, ChevronDown, Search, X } from "lucide-react";
 import { AI_REASONING_EFFORT_OPTIONS, type AiConfig, type AiModelSettings, type AiReasoningEffort } from "../types";
 
 interface Props {
@@ -34,9 +34,10 @@ export function AiModelControls({ config, disabled, onChange }: Props) {
       const above = Math.max(0, anchor.top - topEdge - 8);
       const below = Math.max(0, window.innerHeight - anchor.bottom - 8);
       const showAbove = above >= 280 || above >= below;
-      const width = Math.min(bounds.width, window.innerWidth - 16);
+      // 菜单右侧与输入框对齐，面板拉宽时菜单仍保持紧凑。
+      const width = Math.min(320, bounds.width, window.innerWidth - 16);
       setPopoverPosition({
-        left: Math.max(8, Math.min(bounds.left, window.innerWidth - width - 8)),
+        left: Math.max(8, Math.min(bounds.right, window.innerWidth - 8) - width),
         width,
         maxHeight: Math.min(380, showAbove ? above : below),
         ...(showAbove ? { bottom: window.innerHeight - anchor.top + 8 } : { top: anchor.bottom + 8 }),
@@ -65,6 +66,8 @@ export function AiModelControls({ config, disabled, onChange }: Props) {
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      // 在子菜单里按 Esc 时，先让浏览器收起提供商或思考强度的选项。
+      if (CSS.supports("selector(select:open)") && controlRef.current?.querySelector("select:open")) return;
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
@@ -103,13 +106,21 @@ export function AiModelControls({ config, disabled, onChange }: Props) {
       >
         <span>{config.model || "选择模型"}</span>
         <small>{effortLabel}</small>
-        <ChevronDown size={11} aria-hidden="true" />
+        <ChevronDown size={13} aria-hidden="true" />
       </button>
       {open && (
         <section className="composer-model-popover" style={popoverPosition} id={popoverId} role="dialog" aria-label="选择对话模型">
           <header>
-            <strong>模型与思考强度</strong>
-            <button className="composer-picker-done" type="button" onClick={() => { setOpen(false); triggerRef.current?.focus(); }}>完成</button>
+            <strong>当前会话的模型与思考强度</strong>
+            <button
+              className="composer-picker-done"
+              type="button"
+              aria-label="完成"
+              title="完成"
+              onClick={() => { setOpen(false); triggerRef.current?.focus(); }}
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
           </header>
           <label className="composer-picker-setting composer-provider-control">
             <span>提供商</span>
@@ -117,10 +128,11 @@ export function AiModelControls({ config, disabled, onChange }: Props) {
               onChange={(event) => { onChange({ providerId: event.target.value }); setQuery(""); }}>
               {config.providers.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
+            <ChevronDown size={14} aria-hidden="true" />
           </label>
           <form className="composer-model-search" onSubmit={(event) => { event.preventDefault(); if (filtered.length === 1) choose(filtered[0]); }}>
-            <Search size={14} aria-hidden="true" />
-            <input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} aria-label="搜索模型 ID" placeholder="搜索已配置的模型"
+            <Search size={16} aria-hidden="true" />
+            <input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} aria-label="搜索模型 ID" placeholder="搜索模型"
               onKeyDown={(event) => {
                 if (event.key === "ArrowDown") {
                   event.preventDefault();
@@ -128,11 +140,27 @@ export function AiModelControls({ config, disabled, onChange }: Props) {
                 }
               }} />
           </form>
-          <div className="composer-model-list" aria-label="可用模型">
+          <div
+            className="composer-model-list"
+            aria-label="可用模型"
+            onKeyDown={(event) => {
+              if (!(event.target instanceof HTMLButtonElement)) return;
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                const next = event.target.nextElementSibling;
+                if (next instanceof HTMLButtonElement) next.focus();
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                const previous = event.target.previousElementSibling;
+                if (previous instanceof HTMLButtonElement) previous.focus();
+                else controlRef.current?.querySelector<HTMLInputElement>(".composer-model-search input")?.focus();
+              }
+            }}
+          >
             {filtered.map((model) => (
               <button className={`composer-model-option ${model === config.model ? "selected" : ""}`} key={model} type="button" aria-pressed={model === config.model} onClick={() => choose(model)}>
                 <span>{model}</span>
-                {model === config.model && <Check size={14} aria-hidden="true" />}
+                {model === config.model && <Check size={16} aria-hidden="true" />}
               </button>
             ))}
           </div>
@@ -144,6 +172,7 @@ export function AiModelControls({ config, disabled, onChange }: Props) {
                 <option key={option.value} value={option.value}>{option.label}</option>
               ))}
             </select>
+            <ChevronDown size={14} aria-hidden="true" />
           </label>
           <p className="composer-model-note" role="status">{filtered.length ? `${provider?.name} · ${available.length} 个已配置模型` : "没有匹配的模型，可在设置中添加。"}</p>
         </section>

@@ -1,4 +1,4 @@
-import type { AiMessage, ServerProfile } from "./types";
+import type { AiMessage, AiModelSettings, ServerProfile } from "./types";
 import { saveAiConversations } from "./storage";
 
 export interface AiConversation {
@@ -7,6 +7,8 @@ export interface AiConversation {
   serverName: string;
   title: string;
   messages: AiMessage[];
+  /** 最近选的模型排在最前面。只保存提供商 ID、模型 ID 和思考强度，不保存密钥。 */
+  modelSelections?: AiModelSettings[];
   createdAt: number;
   updatedAt: number;
 }
@@ -77,6 +79,7 @@ export const upsertAiConversation = (
   conversationId: string,
   server: ServerProfile,
   messages: AiMessage[],
+  modelSelections: AiModelSettings[],
 ) => {
   const existing = conversations.find((conversation) => conversation.id === conversationId);
   const now = Date.now();
@@ -86,6 +89,7 @@ export const upsertAiConversation = (
     serverName: server.name,
     title: existing?.title ?? conversationTitle(messages),
     messages,
+    modelSelections: modelSelections.length ? modelSelections : undefined,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };

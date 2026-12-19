@@ -1,6 +1,7 @@
 import {
   lazy,
   Suspense,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -43,6 +44,7 @@ import {
 } from "../aiHistory";
 import { useAiAgent } from "../ai/useAiAgent";
 import { formatBytes, isTauri, uid } from "../lib";
+import { changeAiModelSettings, resolveAiConversationConfig } from "../types";
 import type {
   AiActionStatus,
   AiApprovalPolicy,
@@ -70,16 +72,18 @@ const MarkdownMessage = lazy(() => import("./MarkdownMessage").then((module) => 
 interface Props {
   session: SessionState;
   server: ServerProfile;
-  config: AiConfig;
+  /** 设置页保存的默认配置，面板里的选择只对本次对话生效。 */
+  defaultConfig: AiConfig;
   hidden?: boolean;
   onUpdate: (patch: Partial<SessionState>) => void;
-  onModelSettingsChange: (patch: Partial<AiModelSettings>) => void;
   onOpenSettings: () => void;
   onClose: () => void;
 }
 
 interface DraftAiAttachment extends Omit<AiImageAttachment, "remotePath"> {
   remotePath?: string;
+  /** 只在草稿里预览本地图片，发送时只带服务器上的文件信息。 */
+  previewUrl?: string;
   status: "uploading" | "ready" | "failed";
   error?: string;
 }
@@ -131,9 +135,9 @@ const MESSAGE_TYPE_LABELS: Record<AiMessageType, string> = {
 type AiPermissionMode = AiApprovalPolicy;
 
 const PERMISSION_META: Record<AiPermissionMode, { label: string; description: string }> = {
-  request: { label: "请求批准", description: "高风险或变更型工具调用等待你确认" },
-  reviewer: { label: "替我审批", description: "由设置中的审核模型逐次批准或拒绝" },
-  "full-access": { label: "完全访问", description: "直接执行已启用工具，无需审批，并允许任务所需变更" },
+  request: { label: "请求批准", description: "执行高风险操作或做出更改前先问你" },
+  reviewer: { label: "替我审批", description: "由审核模型判断是否批准操作" },
+  "full-access": { label: "完全访问", description: "直接使用已启用的工具，无需审批" },
 };
 const LARGE_PASTE_THRESHOLD = 32_000;
 const MAX_PASTED_IMAGE_BYTES = 4 * 1024 * 1024;
@@ -309,12 +313,17 @@ function ToolCallCard({ toolCall, onStop }: { toolCall: AiToolResult; onStop?: (
   );
 }
 
-export function AiPane({ session, server, config, hidden = false, onUpdate, onModelSettingsChange, onOpenSettings, onClose }: Props) {
+export function AiPane({ session, server, defaultConfig, hidden = false, onUpdate, onOpenSettings, onClose }: Props) {
   const [drafts, setDrafts] = useState<Record<string, AiComposerDraft>>({});
   const [thinkingOpen, setThinkingOpen] = useState<Record<string, boolean>>({});
   const [historyOpen, setHistoryOpen] = useState(false);
   const [conversations, setConversations] = useState<AiConversation[]>(readAiConversations);
   const [activeConversationId, setActiveConversationId] = useState<string>();
+  const [modelSelections, setModelSelections] = useState<AiModelSettings[]>([]);
+  const config = useMemo(
+    () => resolveAiConversationConfig(defaultConfig, modelSelections),
+    [defaultConfig, modelSelections],
+  );
   const draftKey = activeConversationId ?? NEW_CONVERSATION_DRAFT;
   const { input, attachments, pasteNotice } = drafts[draftKey] ?? EMPTY_DRAFT;
   // Each async upload keeps the draft key from the render that started it.
@@ -347,6 +356,20 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
     setConversations(published);
   };
 
+  const onModelSettingsChange = (patch: Partial<AiModelSettings>) => {
+    const { selectedProviderId: providerId, model, reasoningEffort } = changeAiModelSettings(config, patch);
+    const next = [
+      { providerId, model, reasoningEffort },
+      ...modelSelections.filter((item) => item.providerId !== providerId || item.model !== model),
+    ];
+    setModelSelections(next);
+    // 新对话等发送第一条消息再保存，避免在历史里留下空对话。
+    if (!activeConversationId) return;
+    replaceHistory(conversationsRef.current.map((conversation) => conversation.id === activeConversationId
+      ? { ...conversation, modelSelections: next, updatedAt: Date.now() }
+      : conversation));
+  };
+
   const commitMessages = (next: AiMessage[], persist: boolean) => {
     messagesRef.current = next;
     onUpdate({ aiMessages: next });
@@ -361,6 +384,7 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
       conversationId,
       server,
       next,
+      modelSelections,
     ));
   };
 
@@ -390,18 +414,29 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
     [conversations, server.id],
   );
 
-  useLayoutEffect(() => {
+  const followLatestMessage = useCallback(() => {
     const container = messagesContainerRef.current;
     if (!container || !shouldStickToBottomRef.current) return;
     container.scrollTop = container.scrollHeight;
-  }, [session.aiMessages, hidden]);
+  }, []);
+
+  useLayoutEffect(followLatestMessage, [followLatestMessage, session.aiMessages, hidden]);
+
+  useLayoutEffect(() => {
+    // 输入框变高时，跟随最新消息。用户已向上翻看时保留阅读位置。
+    const container = messagesContainerRef.current;
+    if (!container || hidden) return;
+    const observer = new ResizeObserver(followLatestMessage);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [followLatestMessage, hidden]);
 
   useLayoutEffect(() => {
     const textarea = inputRef.current;
-    if (!textarea) return;
+    // 旧版 WebView2 需要手动按内容调整输入框高度。
+    if (!textarea || CSS.supports("field-sizing", "content")) return;
     textarea.style.height = "auto";
-    textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`;
-    textarea.style.overflowY = textarea.scrollHeight > 200 ? "auto" : "hidden";
+    textarea.style.height = `${textarea.scrollHeight}px`;
   }, [input, hidden, activeConversationId]);
 
   useEffect(() => {
@@ -492,16 +527,18 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
     const results = await Promise.all(pending.map(async (attachment, index) => {
       try {
         if (!isTauri()) throw new Error("仅桌面应用可上传到 SSH 服务器");
+        const contentBase64 = await readBlobAsBase64(selected[index].blob);
         const uploaded = await invoke<AiUploadedAttachment>("upload_ai_attachment", {
           server,
           attachmentId: attachment.id,
           name: attachment.name,
-          contentBase64: await readBlobAsBase64(selected[index].blob),
+          contentBase64,
         });
         setAttachments((current) => current.map((item) => item.id === attachment.id
           ? {
               ...item,
               remotePath: uploaded.remotePath,
+              previewUrl: item.kind === "image" ? `data:${item.mimeType};base64,${contentBase64}` : undefined,
               size: uploaded.size,
               status: "ready",
               error: undefined,
@@ -536,33 +573,27 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
     void addPastedAttachments(imageFiles, largeText);
   };
 
-  const startNewConversation = () => {
+  const activateConversation = (conversation?: AiConversation) => {
     agent.clearQueue();
     if (agent.running) void agent.cancel();
-    activeConversationIdRef.current = undefined;
-    setActiveConversationId(undefined);
-    setHistoryOpen(false);
+    activeConversationIdRef.current = conversation?.id;
+    setActiveConversationId(conversation?.id);
+    setModelSelections(conversation?.modelSelections ?? []);
     setThinkingOpen({});
     shouldStickToBottomRef.current = true;
-    messagesRef.current = [];
-    onUpdate({ aiMessages: [] });
+    messagesRef.current = conversation?.messages ?? [];
+    onUpdate({ aiMessages: messagesRef.current });
+  };
+
+  const startNewConversation = () => {
+    activateConversation();
+    setHistoryOpen(false);
     focusComposer();
   };
 
   const selectConversation = (conversation: AiConversation) => {
     setHistoryOpen(false);
-    if (activeConversationIdRef.current === conversation.id) {
-      focusComposer();
-      return;
-    }
-    agent.clearQueue();
-    if (agent.running) void agent.cancel();
-    activeConversationIdRef.current = conversation.id;
-    setActiveConversationId(conversation.id);
-    setThinkingOpen({});
-    shouldStickToBottomRef.current = true;
-    messagesRef.current = conversation.messages;
-    onUpdate({ aiMessages: conversation.messages });
+    if (activeConversationIdRef.current !== conversation.id) activateConversation(conversation);
     focusComposer();
   };
 
@@ -575,16 +606,7 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
       delete next[conversationId];
       return next;
     });
-    if (activeConversationIdRef.current === conversationId) {
-      agent.clearQueue();
-      if (agent.running) void agent.cancel();
-      activeConversationIdRef.current = undefined;
-      setActiveConversationId(undefined);
-      setThinkingOpen({});
-      shouldStickToBottomRef.current = true;
-      messagesRef.current = [];
-      onUpdate({ aiMessages: [] });
-    }
+    if (activeConversationIdRef.current === conversationId) activateConversation();
     window.requestAnimationFrame(() => {
       const next = historyControlRef.current?.querySelector<HTMLButtonElement>(".ai-history-select");
       (next ?? historyTriggerRef.current)?.focus();
@@ -623,6 +645,7 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
     setAttachments([]);
     setPasteNotice(undefined);
     agent.submit({ content, attachments: readyAttachments, allowTools: true }, "queue");
+    inputRef.current?.focus();
   };
   const hasDraft = Boolean(input.trim() || attachments.length);
   const sendLabel = agent.running || agent.pendingMessages.length ? "加入队列" : "发送";
@@ -901,9 +924,14 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
                   key={attachment.id}
                   title={attachment.error || attachment.remotePath}
                 >
-                  {attachment.kind === "image"
-                    ? <ImageIcon size={13} aria-hidden="true" />
-                    : <FileText size={13} aria-hidden="true" />}
+                  <span className="composer-attachment-preview">
+                    {attachment.previewUrl && (
+                      <img src={attachment.previewUrl} alt="" onError={({ currentTarget }) => { currentTarget.hidden = true; }} />
+                    )}
+                    {attachment.kind === "image"
+                      ? <ImageIcon size={18} aria-hidden="true" />
+                      : <FileText size={18} aria-hidden="true" />}
+                  </span>
                   <span className="attachment-reference-copy">
                     <strong>{attachment.name}</strong>
                     <code>
@@ -925,31 +953,33 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
                       inputRef.current?.focus();
                     }}
                   >
-                    <X size={11} />
+                    <X size={14} aria-hidden="true" />
                   </button>
                 </div>
               ))}
             </div>
           )}
-          <textarea
-            ref={inputRef}
-            rows={2}
-            value={input}
-            aria-label="给 AI 助手发送消息"
-            aria-describedby={`ai-composer-hint-${session.id}`}
-            onChange={(event) => {
-              setInput(event.target.value);
-              setPasteNotice(undefined);
-            }}
-            onPaste={handlePaste}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-                event.preventDefault();
-                send();
-              }
-            }}
-            placeholder={agent.running ? "发送消息，将在当前任务完成后执行…" : "发送消息，或描述一个任务…"}
-          />
+          <label className="composer-input">
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={input}
+              aria-label="给 AI 助手发送消息"
+              aria-describedby={`ai-composer-hint-${session.id}`}
+              onChange={(event) => {
+                setInput(event.target.value);
+                setPasteNotice(undefined);
+              }}
+              onPaste={handlePaste}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                  event.preventDefault();
+                  send();
+                }
+              }}
+              placeholder={agent.running ? "输入下一条消息，发送后排队" : "有问题，尽管问"}
+            />
+          </label>
           <div className="composer-footer">
             <input
               className="sr-only"
@@ -963,6 +993,7 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
                 const files = Array.from(event.currentTarget.files ?? []).filter((file) => file.type.startsWith("image/"));
                 if (files.length) void addPastedAttachments(files);
                 event.currentTarget.value = "";
+                inputRef.current?.focus();
               }}
             />
             <div className="composer-leading-actions">
@@ -973,35 +1004,62 @@ export function AiPane({ session, server, config, hidden = false, onUpdate, onMo
                 aria-label="添加图片"
                 disabled={attachments.length >= MAX_PASTED_ATTACHMENTS}
                 onClick={() => attachmentInputRef.current?.click()}
-              ><Plus size={18} aria-hidden="true" /></button>
+              >
+                <Plus size={22} aria-hidden="true" />
+              </button>
               <label className="approval-policy-control" data-policy={permissionMode} title={PERMISSION_META[permissionMode].description}>
-                <ShieldCheck size={13} aria-hidden="true" />
-                <select aria-label="助手权限" value={permissionMode} disabled={agent.running}
-                  onChange={(event) => onUpdate({ approvalPolicy: event.target.value as AiPermissionMode })}>
-                  <option value="request">请求批准</option>
-                  <option value="reviewer" disabled={!config.reviewerModel.trim()}>替我审批</option>
-                  <option value="full-access">完全访问</option>
+                {permissionMode === "full-access"
+                  ? <ShieldAlert size={16} aria-hidden="true" />
+                  : <ShieldCheck size={16} aria-hidden="true" />}
+                <select
+                  aria-label="助手权限"
+                  value={permissionMode}
+                  disabled={agent.running}
+                  onChange={(event) => onUpdate({ approvalPolicy: event.target.value as AiPermissionMode })}
+                >
+                  {Object.entries(PERMISSION_META).map(([mode, { label, description }]) => {
+                    const needsReviewer = mode === "reviewer" && !config.reviewerModel.trim();
+                    return (
+                      <option
+                        key={mode}
+                        value={mode}
+                        disabled={needsReviewer}
+                        data-description={needsReviewer ? "请先在助手设置中选择审核模型" : description}
+                      >
+                        {label}
+                      </option>
+                    );
+                  })}
                 </select>
-                <ChevronDown size={10} aria-hidden="true" />
+                <ChevronDown size={13} aria-hidden="true" />
               </label>
             </div>
             <AiModelControls config={config} disabled={false} onChange={onModelSettingsChange} />
             <div className="composer-send-actions">
               {agent.running && (
-                <button className="send-button stop" title={agent.stopping ? "正在停止助手" : "停止助手并暂停队列"} aria-label="停止助手" disabled={agent.stopping} onClick={() => void agent.cancel()}>
-                  <Square size={12} fill="currentColor" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="send-button stop"
+                  title={agent.stopping ? "正在停止助手" : "停止助手并暂停队列"}
+                  aria-label="停止助手"
+                  disabled={agent.stopping}
+                  onClick={() => void agent.cancel()}
+                >
+                  <Square size={14} fill="currentColor" aria-hidden="true" />
                 </button>
               )}
-              {(!agent.running || hasDraft) && <button
-                className="send-button"
-                title={sendLabel}
-                aria-label={sendLabel}
-                disabled={attachments.some((attachment) => attachment.status !== "ready")
-                  || !hasDraft}
-                onClick={() => void send()}
-              >
-                <ArrowUp size={18} aria-hidden="true" />
-              </button>}
+              {(!agent.running || hasDraft) && (
+                <button
+                  type="button"
+                  className="send-button"
+                  title={sendLabel}
+                  aria-label={sendLabel}
+                  disabled={!hasDraft || attachments.some((attachment) => attachment.status !== "ready")}
+                  onClick={() => send()}
+                >
+                  <ArrowUp size={21} strokeWidth={2.5} aria-hidden="true" />
+                </button>
+              )}
             </div>
           </div>
         </div>
