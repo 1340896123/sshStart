@@ -20,7 +20,7 @@ use tauri::{AppHandle, Emitter};
 const TOKEN_ACCOUNT: &str = "sync:token";
 const EMAIL_ACCOUNT: &str = "sync:email";
 const MAX_KEY_FILES: usize = 128;
-const MAX_KEY_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_KEY_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_KEY_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 const PORTABLE_KEY_PREFIX: &str = "sshstar-key://";
 const SYNC_STATE_FILE: &str = "sync-state.json";
@@ -600,6 +600,11 @@ fn is_key_file_name(name: &str) -> bool {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("key"))
 }
 
+pub(crate) fn managed_key_name<'a>(path: &'a Path, directory: &Path) -> Option<&'a str> {
+    let name = path.file_name()?.to_str()?;
+    (path.parent() == Some(directory) && is_key_file_name(name)).then_some(name)
+}
+
 fn list_sshstar_key_files(directory: &Path) -> Result<Vec<KeyFileInfo>, String> {
     if !directory.exists() {
         return Ok(Vec::new());
@@ -1091,13 +1096,19 @@ fn restored_key_path_updates(
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| available_files.get(&name.to_lowercase()).copied());
-        let generated_name = server_key_file_name(&reference);
-        let file_name = bindings
-            .get(&binding_key)
-            .copied()
-            .and_then(|name| available_files.get(&name.to_lowercase()).copied())
-            .or(current_name)
-            .or_else(|| available_files.get(&generated_name.to_lowercase()).copied());
+        // A profile can reach a second device before its new key backup.
+        // Never replace its managed name with an older binding for this server.
+        let file_name = if managed_key_name(&reference.source_path, directory).is_some() {
+            current_name
+        } else {
+            let generated_name = server_key_file_name(&reference);
+            bindings
+                .get(&binding_key)
+                .copied()
+                .and_then(|name| available_files.get(&name.to_lowercase()).copied())
+                .or(current_name)
+                .or_else(|| available_files.get(&generated_name.to_lowercase()).copied())
+        };
         let Some(file_name) = file_name else {
             continue;
         };
@@ -1321,52 +1332,83 @@ where
     Ok(())
 }
 
-fn transform_snapshot_key_paths<F>(mut snapshot: Value, transform: F) -> Result<Value, String>
+fn transform_server_key_paths<F>(servers: &mut [Value], transform: F) -> Result<(), String>
 where
     F: Fn(&str) -> Result<Option<String>, String>,
 {
-    if let Some(servers) = snapshot.get_mut("servers").and_then(Value::as_array_mut) {
-        for server in servers {
-            let Some(object) = server.as_object_mut() else {
-                continue;
-            };
-            transform_private_key_path(object, &transform)?;
-            if let Some(jump_host) = object.get_mut("jumpHost").and_then(Value::as_object_mut) {
-                transform_private_key_path(jump_host, &transform)?;
-            }
+    for server in servers {
+        let Some(object) = server.as_object_mut() else {
+            continue;
+        };
+        transform_private_key_path(object, &transform)?;
+        if let Some(jump_host) = object.get_mut("jumpHost").and_then(Value::as_object_mut) {
+            transform_private_key_path(jump_host, &transform)?;
         }
     }
-    Ok(snapshot)
+    Ok(())
 }
 
-fn make_snapshot_key_paths_portable(snapshot: Value, directory: &Path) -> Result<Value, String> {
-    transform_snapshot_key_paths(snapshot, |value| {
-        let Ok(relative) = Path::new(value).strip_prefix(directory) else {
-            return Ok(None);
-        };
-        if relative.components().count() != 1 {
-            return Ok(None);
-        }
-        let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
-            return Ok(None);
-        };
-        if !is_key_file_name(name) {
-            return Ok(None);
-        }
-        Ok(Some(format!("{PORTABLE_KEY_PREFIX}{name}")))
+pub(crate) fn make_server_key_paths_portable(
+    servers: &mut [Value],
+    directory: &Path,
+) -> Result<(), String> {
+    transform_server_key_paths(servers, |value| {
+        Ok(managed_key_name(Path::new(value), directory)
+            .map(|name| format!("{PORTABLE_KEY_PREFIX}{name}")))
     })
 }
 
-fn resolve_snapshot_key_paths(snapshot: Value, directory: &Path) -> Result<Value, String> {
-    transform_snapshot_key_paths(snapshot, |value| {
+pub(crate) fn resolve_server_key_paths(
+    servers: &mut [Value],
+    directory: &Path,
+    reject_invalid: bool,
+) -> Result<(), String> {
+    transform_server_key_paths(servers, |value| {
         let Some(name) = value.strip_prefix(PORTABLE_KEY_PREFIX) else {
             return Ok(None);
         };
         if !is_key_file_name(name) {
-            return Err("同步数据包含无效的便携密钥路径".to_string());
+            // A mistyped local path must not prevent the entire workspace from opening.
+            if !reject_invalid {
+                return Ok(None);
+            }
+            return Err("数据包含无效的便携密钥路径".to_string());
         }
         Ok(Some(directory.join(name).to_string_lossy().to_string()))
     })
+}
+
+pub(crate) fn make_snapshot_key_paths_portable(
+    mut snapshot: Value,
+    directory: &Path,
+) -> Result<Value, String> {
+    if let Some(servers) = snapshot.get_mut("servers").and_then(Value::as_array_mut) {
+        make_server_key_paths_portable(servers, directory)?;
+    }
+    Ok(snapshot)
+}
+
+pub(crate) fn resolve_snapshot_key_paths(
+    mut snapshot: Value,
+    directory: &Path,
+) -> Result<Value, String> {
+    // Server-list imports also accept a bare array or a data field.
+    let rows = match &mut snapshot {
+        Value::Array(rows) => Some(rows),
+        Value::Object(object) => {
+            let field = if object.get("servers").is_some_and(Value::is_array) {
+                "servers"
+            } else {
+                "data"
+            };
+            object.get_mut(field).and_then(Value::as_array_mut)
+        }
+        _ => None,
+    };
+    if let Some(servers) = rows {
+        resolve_server_key_paths(servers, directory, true)?;
+    }
+    Ok(snapshot)
 }
 
 fn hydrate_snapshot(mut snapshot: Value) -> Value {
@@ -2959,6 +3001,103 @@ mod tests {
     }
 
     #[test]
+    fn stale_key_backup_cannot_revert_a_managed_path_after_rotation() {
+        let directory = Path::new("current/.sshStar");
+        let server = serde_json::from_value(json!({
+            "id": "server", "authType": "key", "privateKeyPath": directory.join("new.key")
+        })).unwrap();
+        let mut bundle: super::KeyBundle = serde_json::from_value(json!({
+            "version": 1, "createdAt": 1,
+            "files": [{"name": "old.key", "content": "b2xk"}],
+            "serverPaths": [{"serverId": "server", "jumpHost": false, "fileName": "old.key"}]
+        })).unwrap();
+        let servers = [server];
+        assert!(super::restored_key_path_updates(&bundle, &servers, directory).is_empty());
+        bundle.files.push(super::KeyBundleFile {
+            name: "new.key".into(),
+            content: "bmV3".into(),
+        });
+        let updates = super::restored_key_path_updates(&bundle, &servers, directory);
+        assert_eq!(Path::new(&updates[0].private_key_path), directory.join("new.key"));
+    }
+
+    #[test]
+    #[ignore = "run test/sshLoginKeys.sh with OpenSSH on Linux"]
+    fn openssh_login_key_migration() {
+        use std::{env, fs};
+        let root = PathBuf::from(env::var_os("SSHSTAR_KEY_TEST_DIR").unwrap());
+        let directory = super::sshstar_directory().unwrap();
+        let port: u16 = env::var("SSHSTAR_KEY_TEST_PORT").unwrap().parse().unwrap();
+        let username = env::var("SSHSTAR_KEY_TEST_USER").unwrap();
+        let bundle_file = root.join("backup");
+        let profiles = root.join("servers.json").to_str().unwrap().to_owned();
+        let passphrase = "integration-only";
+        let login = |profile: &serde_json::Value| {
+            let mut server: crate::ServerProfile = serde_json::from_value(profile.clone()).unwrap();
+            server.passphrase = Some(passphrase.into());
+            crate::connect_ssh(&server).map(|session| session.authenticated())
+        };
+        if directory == root.join("a/.sshStar") {
+            let mut profile = json!({
+                "id": "test", "host": "127.0.0.1", "port": port, "username": username,
+                "authType": "key", "privateKeyPath": root.join("rejected"),
+                "jumpHost": {
+                    "enabled": true, "host": "127.0.0.1", "port": port, "username": username,
+                    "authType": "key", "privateKeyPath": root.join("jump")
+                }
+            });
+            assert!(login(&profile).unwrap_err().contains("私钥认证失败"));
+            assert!(super::list_sshstar_key_files(&directory)
+                .unwrap()
+                .is_empty());
+            profile["privateKeyPath"] = json!(root.join("primary"));
+            assert!(login(&profile).unwrap());
+            assert_eq!(super::list_sshstar_key_files(&directory).unwrap().len(), 2);
+            for (role, file) in [("", "primary"), ("/jumpHost", "jump")] {
+                let original = fs::read(root.join(file)).unwrap();
+                let managed = directory.join(format!("ssh-{}.key", crate::sha256_hex(&original)));
+                assert!(fs::read(&managed).unwrap() == original);
+                profile.pointer_mut(role).unwrap()["privateKeyPath"] = json!(managed);
+            }
+            let server = serde_json::from_value(profile.clone()).unwrap();
+            let prepared = super::build_key_bundle(&[server]).unwrap();
+            assert!(prepared.managed_copies.is_empty());
+            assert_eq!(prepared.bundle.server_paths.len(), 2);
+            let raw = serde_json::to_vec(&prepared.bundle).unwrap();
+            fs::write(
+                bundle_file,
+                super::encrypt_with_passphrase(&raw, passphrase).unwrap(),
+            )
+            .unwrap();
+            let document = json!({"servers": [profile]});
+            crate::server_transfer::write_server_export_file(
+                profiles.clone(),
+                document.to_string(),
+            )
+            .unwrap();
+            let exported = fs::read_to_string(profiles).unwrap();
+            assert_eq!(exported.matches("sshstar-key://").count(), 2);
+            assert!(!exported.contains(root.to_str().unwrap()));
+        } else {
+            assert_eq!(directory, root.join("b/.sshStar"));
+            let imported = crate::server_transfer::read_server_import_file(profiles).unwrap();
+            let mut data: serde_json::Value = serde_json::from_str(&imported).unwrap();
+            let profile = &mut data["servers"][0];
+            assert!(login(profile).unwrap_err().contains("同步密钥"));
+            let local = super::build_key_bundle(&[]).unwrap().bundle;
+            let backup = fs::read_to_string(bundle_file).unwrap();
+            let raw = super::decrypt_with_passphrase(&backup, passphrase).unwrap();
+            let (remote, files) = super::decode_key_bundle(&raw).unwrap();
+            super::merge_key_bundles(&local, Some(&remote)).unwrap();
+            super::persist_synced_keys(&directory, &local, &files).unwrap();
+            assert!(login(profile).unwrap());
+            profile["jumpHost"]["enabled"] = json!(false);
+            assert!(login(profile).unwrap());
+            assert_eq!(super::list_sshstar_key_files(&directory).unwrap().len(), 4);
+        }
+    }
+
+    #[test]
     fn portable_server_key_paths_round_trip_for_primary_and_jump_hosts() {
         let directory = PathBuf::from("test-home").join(".sshStar");
         let primary = directory.join("primary.key").to_string_lossy().to_string();
@@ -2992,6 +3131,20 @@ mod tests {
             restored["servers"][0]["jumpHost"]["privateKeyPath"],
             directory.join("jump.key").to_string_lossy().as_ref()
         );
+    }
+
+    #[test]
+    fn invalid_local_reference_does_not_block_other_servers_or_allow_traversal() {
+        let directory = Path::new("home/.sshStar");
+        let mut servers = [
+            json!({"privateKeyPath": "sshstar-key://../bad.key"}),
+            json!({"privateKeyPath": "sshstar-key://working.key"}),
+        ];
+        super::resolve_server_key_paths(&mut servers, directory, false).unwrap();
+        assert_eq!(servers[0]["privateKeyPath"], "sshstar-key://../bad.key");
+        assert_eq!(servers[1]["privateKeyPath"], json!(directory.join("working.key")));
+        assert!(super::resolve_snapshot_key_paths(json!(servers), directory).is_err());
+        assert!(super::resolve_snapshot_key_paths(json!({"data": servers}), directory).is_err());
     }
 
     #[test]

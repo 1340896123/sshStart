@@ -44,6 +44,7 @@ import {
   stampUnversionedSnapshot,
 } from "./cloudSyncMerge";
 import { connectionIdentity, isTauri, uid } from "./lib";
+import { keyPathUpdater, type LoginKeyEvent } from "./serverKeyPaths";
 import {
   isGroupWithin,
   moveGroupToPosition,
@@ -162,6 +163,7 @@ export default function App() {
   const [aiImportOpen, setAiImportOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [transfers, setTransfers] = useState<TransferTask[]>([]);
+  const [keySaveWarning, setKeySaveWarning] = useState("");
   const [cloudSyncActivity, setCloudSyncActivity] = useState<CloudSyncProgress>();
   const cancelledTransfers = useRef(new Set<string>());
   const transferProgressSamples = useRef(new Map<string, {
@@ -603,38 +605,51 @@ export default function App() {
     openSession(nextServer, true);
   };
 
-  const manageServerKeyPaths = (updates: ServerKeyPathUpdate[]) => {
-    if (updates.length === 0) return;
-    const paths = new Map<string, { primary?: string; jump?: string }>();
-    updates.forEach((update) => {
-      const current = paths.get(update.serverId) ?? {};
-      if (update.jumpHost) current.jump = update.privateKeyPath;
-      else current.primary = update.privateKeyPath;
-      paths.set(update.serverId, current);
-    });
+  const manageServerKeyPaths = useCallback((updates: ServerKeyPathUpdate[]) => {
+    if (!updates.length) return;
+    const apply = keyPathUpdater(updates);
     const changedIds: string[] = [];
     const nextServers = snapshotRef.current.servers.map((server) => {
-      const update = paths.get(server.id);
-      if (!update) return server;
-      const primaryChanged = update.primary !== undefined && update.primary !== server.privateKeyPath;
-      const jumpChanged = server.jumpHost && update.jump !== undefined && update.jump !== server.jumpHost.privateKeyPath;
-      if (!primaryChanged && !jumpChanged) return server;
-      changedIds.push(server.id);
-      return {
-        ...server,
-        privateKeyPath: update.primary ?? server.privateKeyPath,
-        jumpHost: server.jumpHost
-          ? { ...server.jumpHost, privateKeyPath: update.jump ?? server.jumpHost.privateKeyPath }
-          : undefined,
-      };
+      const next = apply(server);
+      if (next !== server) changedIds.push(server.id);
+      return next;
     });
+    // Tabs and retries retain their original endpoint even after a profile edit.
+    if (updates.every((update) => update.source)) {
+      const updateSnapshot = <T extends { server?: ServerProfile }>(item: T): T => {
+        if (!item.server) return item;
+        const server = apply(item.server);
+        return server === item.server ? item : { ...item, server };
+      };
+      setSessions((current) => current.map(updateSnapshot));
+      setTransfers((current) => current.map(updateSnapshot));
+    }
     if (!changedIds.length) return;
-    // Keep an immediate snapshot for callers that synchronize right after this
-    // state update, before React has committed the next render.
+    // Key sync can request a snapshot before React commits this render.
     snapshotRef.current = { ...snapshotRef.current, servers: nextServers };
-    setServers(nextServers);
+    setServers((current) => current.map(apply));
     markSyncChange({ serverIds: changedIds });
-  };
+  }, [markSyncChange]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    const listener = listen<LoginKeyEvent>("ssh-login-keys", ({ payload }) => {
+      if (disposed) return;
+      manageServerKeyPaths(payload.updates);
+      if (payload.warnings.length) setKeySaveWarning(payload.warnings.join(" "));
+    });
+    return () => {
+      disposed = true;
+      void listener.then((unlisten) => unlisten());
+    };
+  }, [manageServerKeyPaths]);
+
+  useEffect(() => {
+    if (!keySaveWarning) return;
+    const timer = window.setTimeout(() => setKeySaveWarning(""), 10000);
+    return () => window.clearTimeout(timer);
+  }, [keySaveWarning]);
 
   const copyServerInfo = async (server: ServerProfile) => {
     if (!navigator.clipboard) throw new Error("当前环境不支持复制到剪贴板");
@@ -1237,6 +1252,7 @@ export default function App() {
             ) : <span>服务器工作台</span>}
           </span>
           {!isTauri() && <span className="titlebar-preview">界面预览</span>}
+          {keySaveWarning && <span className="titlebar-sync-status error" role="status" title={keySaveWarning}>私钥保存失败，仍使用原路径</span>}
           {cloudSyncActivity && (
             <span className={`titlebar-sync-status ${cloudSyncActivity.status}`} title={cloudSyncActivity.message}>
               <Cloud size={12} />

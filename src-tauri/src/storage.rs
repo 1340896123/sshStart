@@ -1,4 +1,5 @@
-use crate::crypto::{decrypt_json, encrypt_json, ensure_key};
+use crate::cloud_sync::{make_server_key_paths_portable, resolve_server_key_paths};
+use crate::crypto::{decrypt_json, encrypt_json, ensure_key, sshstar_directory};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
@@ -156,8 +157,10 @@ mod provider_secret_tests {
 
 #[tauri::command]
 pub fn load_app_state(database: State<'_, AppDatabase>) -> Result<AppStorageState, String> {
+    let mut servers = read_array(&database, SERVERS_KEY)?;
+    resolve_server_key_paths(&mut servers, &sshstar_directory()?, false)?;
     Ok(AppStorageState {
-        servers: read_array(&database, SERVERS_KEY)?,
+        servers,
         deleted_server_ids: read_string_array(&database, DELETED_SERVER_IDS_KEY)?,
         saved_groups: read_string_array(&database, SERVER_GROUPS_KEY)?,
         ai_config: database.read_value(AI_CONFIG_KEY)?,
@@ -173,6 +176,7 @@ pub fn save_servers(
     mut servers: Vec<Value>,
 ) -> Result<(), String> {
     servers.iter_mut().for_each(strip_secret_fields);
+    make_server_key_paths_portable(&mut servers, &sshstar_directory()?)?;
     database.write_value(SERVERS_KEY, &Value::Array(servers))
 }
 

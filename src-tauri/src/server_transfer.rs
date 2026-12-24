@@ -1,3 +1,5 @@
+use crate::cloud_sync::{make_snapshot_key_paths_portable, resolve_snapshot_key_paths};
+use crate::crypto::sshstar_directory;
 use std::fs;
 use std::path::Path;
 
@@ -17,7 +19,9 @@ pub(crate) fn read_server_import_file(path: String) -> Result<String, String> {
     if metadata.len() > MAX_IMPORT_BYTES {
         return Err("导入文件不能超过 10 MB".to_string());
     }
-    fs::read_to_string(path).map_err(|error| format!("读取导入文件失败: {error}"))
+    let content = fs::read_to_string(path).map_err(|error| format!("读取导入文件失败: {error}"))?;
+    let document = serde_json::from_str(&content).map_err(|e| format!("解析导入文件失败: {e}"))?;
+    Ok(resolve_snapshot_key_paths(document, &sshstar_directory()?)?.to_string())
 }
 
 #[tauri::command]
@@ -26,6 +30,12 @@ pub(crate) fn write_server_export_file(path: String, content: String) -> Result<
     if path.as_os_str().is_empty() {
         return Err("未选择导出位置".to_string());
     }
+    if content.len() > MAX_EXPORT_BYTES {
+        return Err("导出内容不能超过 10 MB".to_string());
+    }
+    let document = serde_json::from_str(&content).map_err(|e| format!("解析导出内容失败: {e}"))?;
+    let portable = make_snapshot_key_paths_portable(document, &sshstar_directory()?)?;
+    let content = serde_json::to_string_pretty(&portable).map_err(|e| e.to_string())?;
     if content.len() > MAX_EXPORT_BYTES {
         return Err("导出内容不能超过 10 MB".to_string());
     }

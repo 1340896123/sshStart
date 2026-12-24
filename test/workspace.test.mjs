@@ -6,7 +6,11 @@ import renderer, { act } from "react-test-renderer";
 
 let invokeHandler;
 mock.module("@tauri-apps/api/core", { namedExports: { invoke: (...args) => invokeHandler(...args) } });
-mock.module("@tauri-apps/api/event", { namedExports: { listen: async () => () => {} } });
+const listeners = new Map();
+mock.module("@tauri-apps/api/event", { namedExports: { listen: async (name, handler) => {
+  listeners.set(name, handler);
+  return () => listeners.delete(name);
+} } });
 mock.module("@tauri-apps/plugin-dialog", { namedExports: { open: async () => null, save: async () => null } });
 mock.module(new URL("../src/devBootstrap.ts", import.meta.url).href, { namedExports: { DEV_BOOTSTRAP: undefined } });
 const components = {};
@@ -73,4 +77,41 @@ test("existing sessions and transfer retries keep their target when a profile is
   assert.equal(transfer.props.transfers[0].server.host, "old.example");
   await act(async () => transfer.props.onRetry(transfer.props.transfers[0]));
   assert.equal(h.calls.find(call => call.command === "start_upload_file").args.server.host, "old.example");
+});
+
+test("authenticated key paths reach open tabs, local persistence and pending cloud updates once", async t => {
+  const h = await setup(t);
+  const server = { ...h.snapshot.servers[0], authType: "key", privateKeyPath: "/old/id", passphrase: "local" };
+  await act(async () => h.load.resolve({ ...h.snapshot, servers: [server] }));
+  await act(() => h.component("ServerTree").props.onOpen(server));
+  const sessionId = h.component("TerminalPane").props.session.id;
+  const request = { direction: "upload", fileName: "a", sourcePath: "local", destinationPath: "/tmp/a" };
+  const filePane = h.component("SystemDock").props.filePane;
+  await act(async () => {
+    await filePane.props.onTransfer(request, async () => { throw new Error("offline"); }).catch(() => {});
+  });
+  const { host, port, username, privateKeyPath } = server;
+  const update = {
+    serverId: server.id, jumpHost: false, privateKeyPath: "/home/user/.sshStar/ssh-key.key",
+    source: { host, port, username, privateKeyPath },
+  };
+  const login = () => listeners.get("ssh-login-keys")({ payload: { updates: [update], warnings: [] } });
+  const saves = () => h.calls.filter(call => call.command === "save_servers");
+  await act(login);
+  assert.equal(h.component("TerminalPane").props.session.id, sessionId);
+  assert.equal(h.component("TerminalPane").props.server.privateKeyPath, update.privateKeyPath);
+  assert.equal(h.component("SystemDock").props.filePane.props.server.privateKeyPath, update.privateKeyPath);
+  assert.equal(saves().at(-1).args.servers[0].privateKeyPath, update.privateKeyPath);
+  assert.equal(saves().at(-1).args.servers[0].passphrase, undefined);
+  const meta = h.calls.filter(call => call.command === "save_sync_metadata").at(-1);
+  assert.deepEqual(meta.args.syncMeta.pending.serverIds, [server.id]);
+  const count = saves().length;
+  await act(login);
+  assert.equal(saves().length, count);
+  await act(() => h.component("ServerTree").props.onOpen(h.component("ServerTree").props.servers[0]));
+  assert.equal(h.root.root.findAllByType(components.TerminalPane).length, 1);
+  await act(() => h.root.root.findAllByType("button").find(button => button.props.title === "文件传输").props.onClick());
+  const panel = h.component("TransferPanel");
+  await act(async () => panel.props.onRetry(panel.props.transfers[0]));
+  assert.equal(h.calls.find(call => call.command === "start_upload_file").args.server.privateKeyPath, update.privateKeyPath);
 });
