@@ -1,3 +1,5 @@
+mod paste;
+
 use super::{
     connect_ssh, remote_parent_and_name, run_command_sync, shell_quote, successful_output,
     ServerProfile, BASE64_STANDARD, PYTHON_BOOTSTRAP,
@@ -22,6 +24,24 @@ fn open_sftp(server: &ServerProfile) -> Result<Sftp, String> {
     connect_ssh(server)?
         .sftp()
         .map_err(|error| format!("SFTP 初始化失败: {error}"))
+}
+
+#[tauri::command]
+pub(super) async fn paste_remote_path(
+    server: ServerProfile,
+    source_path: String,
+    destination_dir: String,
+    is_dir: bool,
+    cut: bool,
+) -> Result<String, String> {
+    if !destination_dir.starts_with('/') {
+        return Err("粘贴目标必须是绝对路径".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        paste::paste(&server, &source_path, &destination_dir, is_dir, cut)
+    })
+    .await
+    .map_err(|error| format!("粘贴任务失败: {error}"))?
 }
 
 #[tauri::command]
@@ -194,6 +214,7 @@ mod tests {
             passphrase: None,
             jump_host: None,
         };
+        paste::check_openssh_paste(&server, tempfile::tempdir_in(&root).unwrap().path());
         let work = tempfile::tempdir_in(root).unwrap();
         let path = |name: &str| work.path().join(name).to_str().unwrap().to_owned();
         let remove = |name: &str, dir, recursive| {

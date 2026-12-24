@@ -4,6 +4,7 @@ import { test } from "node:test";
 import React from "react";
 import renderer, { act } from "react-test-renderer";
 const { extractionFolder, FileContextMenu } = await import("../src/components/FileContextMenu.tsx");
+const { directoryAfterPaste } = await import("../src/fileClipboard.ts");
 const { FileActionDialog } = await import("../src/components/FileActionDialog.tsx");
 
 test("archive targets keep compound extensions together and avoid occupied names", () => {
@@ -19,19 +20,27 @@ test("archive targets keep compound extensions together and avoid occupied names
 
 test("right-click actions match the selected item and the blank area", () => {
   const actions = [];
-  const labels = (file) => {
+  const labels = (file, canPaste = true) => {
     let root;
     act(() => { root = renderer.create(React.createElement(FileContextMenu, {
-      menu: { file }, editable: false, canChange: true, extractFolder: extractionFolder(file, []),
+      menu: { file }, editable: false, canChange: true, canPaste, extractFolder: extractionFolder(file, []),
       onAction: (action) => actions.push(action),
     })); });
     const items = root.root.findAllByProps({ role: "menuitem" });
-    items.forEach(item => item.props.onClick());
+    const paste = items.find(item => item.props.title.startsWith("粘贴"));
+    assert.equal(paste.props.disabled, !canPaste);
+    items.filter(item => !item.props.disabled).forEach(item => item.props.onClick());
     const result = items.map(item => item.props.title);
     act(() => root.unmount());
     return result;
   };
   assert.ok(labels({ name: "demo.zip" }).includes("解压到 demo/"));
+  for (const action of ["copy", "cut", "paste"]) assert.ok(actions.includes(action));
+  assert.ok(labels({ name: "dir", isDir: true }).includes("粘贴到此文件夹"));
+  assert.ok(labels().includes("粘贴"));
+  assert.ok(!labels().includes("剪切"));
+  labels(undefined, false);
+  labels({ name: "file" }, false);
   assert.ok(actions.includes("extract"));
   assert.ok(actions.includes("delete"));
   assert.ok(labels({ name: "demo.zip", isDir: true }).includes("在新标签页打开"));
@@ -52,4 +61,15 @@ test("cancel and Escape close the confirmation without invoking delete", () => {
   root.root.findByType("form").props.onSubmit({ preventDefault() {} });
   assert.equal(deleted, 1);
   act(() => root.unmount());
+});
+
+test("file lists follow moved folders and only refresh directories affected by a paste", () => {
+  const move = { movedFrom: "/home/src", destination: "/data/src (2)" };
+  assert.equal(directoryAfterPaste("/home", move), "/home");
+  assert.equal(directoryAfterPaste("/data/", move), "/data");
+  assert.equal(directoryAfterPaste("/home/src", move), "/data/src (2)");
+  assert.equal(directoryAfterPaste("/home/src/empty", move), "/data/src (2)/empty");
+  assert.equal(directoryAfterPaste("/home/src2", move), undefined);
+  assert.equal(directoryAfterPaste("/home/src", { destination: "/data/src" }), undefined);
+  assert.equal(directoryAfterPaste("/", { destination: "/note.txt" }), "/");
 });

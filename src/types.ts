@@ -27,6 +27,17 @@ export interface ServerProfile {
   jumpHost?: JumpHostProfile;
 }
 
+export interface FileClipboard {
+  action: "copy" | "cut";
+  file: RemoteFile;
+  pending?: boolean;
+}
+
+export interface FilePaste {
+  movedFrom?: string;
+  destination: string;
+}
+
 export interface SessionState {
   id: string;
   serverId: string;
@@ -37,6 +48,8 @@ export interface SessionState {
   cwd: string;
   selectedFile?: string;
   fileNavigation?: { path: string };
+  fileClipboard?: FileClipboard;
+  filePaste?: FilePaste;
   approvalPolicy?: AiApprovalPolicy;
 }
 

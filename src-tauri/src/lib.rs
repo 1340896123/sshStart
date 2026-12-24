@@ -3366,6 +3366,7 @@ pub fn run() {
             create_directory,
             create_directories,
             file_actions::create_remote_file,
+            file_actions::paste_remote_path,
             file_actions::delete_remote_path,
             file_actions::extract_remote_archive,
             rename_remote_path,
