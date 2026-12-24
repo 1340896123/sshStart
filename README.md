@@ -72,6 +72,12 @@ In **Settings → 模型提供商**, the left tree groups models under their pro
 
 生成摘要会额外消耗 Token。模型无法生成可用摘要时，助手会改用本地摘录。点击输入框下方的「上下文用量」可查看阈值和最近一次压缩方式。
 
+## 私钥保存与换机
+
+使用私钥成功登录后，sshStar 会将目标服务器和已启用跳板机的私钥复制到当前用户的 `~/.sshStar`（Windows 为 `%USERPROFILE%\.sshStar`），并更新服务器配置和已打开会话的私钥路径。原文件保留，内容相同的外部私钥只保存一份。若原文件有口令，副本仍需同一口令。更换私钥时，在服务器编辑窗口重新指定新文件并成功登录即可。
+
+应用数据同步和导出的服务器列表只记录私钥引用，导入时会按当前用户的目录解析。换机时，在原设备打开 **设置 → 云端同步 → 密钥文件同步**，输入加密口令并点击 **同步密钥**。在新设备登录同一账号，使用相同口令同步密钥，即可恢复文件。也可以在两台设备间自行安全迁移对应的 `ssh-*.key` 文件。请保管好应用目录中的私钥副本。
+
 ## Cloud sync service contract
 
 Cloud sync is intentionally backend-agnostic. Configure the API root in Settings → Cloud Sync (or set `VITE_SSHSTAR_SYNC_API_URL` before building). The service must expose:

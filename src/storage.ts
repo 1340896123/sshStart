@@ -106,6 +106,7 @@ export interface ServerKeyPathUpdate {
   serverId: string;
   jumpHost: boolean;
   privateKeyPath: string;
+  source?: Pick<ServerProfile, "host" | "port" | "username" | "privateKeyPath">;
 }
 
 const EMPTY_SNAPSHOT: AppStorageSnapshot = {

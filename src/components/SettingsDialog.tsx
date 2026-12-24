@@ -729,7 +729,7 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
                   </div>
                 </section>
                 {keySyncNotice && <div className="settings-note"><Check size={15} /><span>{keySyncNotice}</span></div>}
-                <div className="settings-note"><KeyRound size={15} /><span>外部私钥会复制到 ~/.sshStar 并更新引用路径。同步会补齐两端缺少的密钥，恢复云端密钥后会同步应用数据。请妥善保管口令，忘记后无法找回。</span></div>
+                <div className="settings-note"><KeyRound size={15} /><span>私钥登录成功后会自动保存到 ~/.sshStar。换设备时，请先在原设备同步密钥，再在新设备使用相同口令同步。恢复密钥后会同步应用数据。请妥善保管口令，忘记后无法找回。</span></div>
               </>
             )}
           </div>

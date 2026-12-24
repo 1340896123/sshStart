@@ -98,7 +98,9 @@ export function ServerDialog({ server, initialGroup, onClose, onSave, onResetHos
       <form className="dialog server-dialog" onSubmit={submit}>
         <div className="dialog-header">
           <div className="dialog-icon"><Server size={17} /></div>
-          <div><h2>{server ? "编辑服务器" : "添加服务器"}</h2><p>连接凭据由系统凭据库加密保存。</p></div>
+          <div><h2>{server ? "编辑服务器" : "添加服务器"}</h2><p>{value.authType === "key" || (value.jumpHost?.enabled && value.jumpHost.authType === "key")
+            ? "登录成功后，私钥会复制到 ~/.sshStar 并更新路径。原文件保留。"
+            : "连接凭据由系统凭据库加密保存。"}</p></div>
           <button type="button" className="icon-button quiet" onClick={onClose} title="关闭"><X size={16} /></button>
         </div>
 

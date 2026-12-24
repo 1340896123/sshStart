@@ -4,6 +4,7 @@ mod cloud_sync;
 mod crypto;
 #[cfg(test)]
 mod known_hosts_tests;
+mod private_keys;
 mod server_transfer;
 mod storage;
 mod system_icons;
@@ -651,25 +652,22 @@ fn verify_known_host_key(
     ))
 }
 
-fn authenticate_session(session: &mut Session, server: &ServerProfile) -> Result<(), String> {
-    match server.auth_type.as_str() {
+fn authenticate_session(
+    session: &mut Session,
+    server: &ServerProfile,
+) -> Result<Option<private_keys::LoginKey>, String> {
+    let key = match server.auth_type.as_str() {
         "key" => {
-            let key_path = server
-                .private_key_path
-                .as_deref()
-                .filter(|path| !path.is_empty())
-                .ok_or_else(|| "未配置私钥路径".to_string())?;
+            let key = private_keys::LoginKey::read(server)?;
             session
-                .userauth_pubkey_file(
+                .userauth_pubkey_memory(
                     &server.username,
                     None,
-                    Path::new(key_path),
-                    server
-                        .passphrase
-                        .as_deref()
-                        .filter(|value| !value.is_empty()),
+                    key.contents(),
+                    server.passphrase.as_deref().filter(|value| !value.is_empty()),
                 )
                 .map_err(|error| format!("私钥认证失败: {error}"))?;
+            Some(key)
         }
         _ => {
             let password = server
@@ -680,15 +678,18 @@ fn authenticate_session(session: &mut Session, server: &ServerProfile) -> Result
             session
                 .userauth_password(&server.username, password)
                 .map_err(|error| format!("密码认证失败: {error}"))?;
+            None
         }
-    }
+    };
     if !session.authenticated() {
         return Err("服务器拒绝了身份验证".to_string());
     }
-    Ok(())
+    Ok(key)
 }
 
-fn connect_ssh_direct(server: &ServerProfile) -> Result<Session, String> {
+fn connect_ssh_direct(
+    server: &ServerProfile,
+) -> Result<(Session, Option<private_keys::LoginKey>), String> {
     let address = resolve_address(&server)?;
     let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(12))
         .map_err(|error| format!("TCP 连接失败: {error}"))?;
@@ -701,8 +702,8 @@ fn connect_ssh_direct(server: &ServerProfile) -> Result<Session, String> {
         .handshake()
         .map_err(|error| format!("SSH 握手失败: {error}"))?;
     verify_known_host(&session, &server)?;
-    authenticate_session(&mut session, server)?;
-    Ok(session)
+    let key = authenticate_session(&mut session, server)?;
+    Ok((session, key))
 }
 
 fn jump_as_server(jump: &JumpHostProfile, id: &str) -> ServerProfile {
@@ -792,13 +793,15 @@ fn relay_jump_channel(mut tcp: TcpStream, mut channel: ssh2::Channel, jump_sessi
 fn connect_ssh(server: &ServerProfile) -> Result<Session, String> {
     let server = hydrate_server_secrets(server);
     let Some(jump) = server.jump_host.as_ref().filter(|jump| jump.enabled) else {
-        return connect_ssh_direct(&server);
+        let (session, key) = connect_ssh_direct(&server)?;
+        private_keys::save_after_login(&server.id, key, None);
+        return Ok(session);
     };
     if jump.host.trim().is_empty() {
         return Err("跳板机地址不能为空".to_string());
     }
     let jump_server = jump_as_server(jump, &server.id);
-    let jump_session = connect_ssh_direct(&jump_server)?;
+    let (jump_session, jump_key) = connect_ssh_direct(&jump_server)?;
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|error| format!("创建本地跳板通道失败: {error}"))?;
     let local_addr = listener
@@ -838,7 +841,8 @@ fn connect_ssh(server: &ServerProfile) -> Result<Session, String> {
         .handshake()
         .map_err(|error| format!("内网目标 SSH 握手失败: {error}"))?;
     verify_known_host(&target_session, &server)?;
-    authenticate_session(&mut target_session, &server)?;
+    let key = authenticate_session(&mut target_session, &server)?;
+    private_keys::save_after_login(&server.id, key, jump_key);
     Ok(target_session)
 }
 
@@ -2762,7 +2766,7 @@ struct RemoteFileSnapshot {
     metadata: ssh2::FileStat,
 }
 
-fn editor_content_hash(bytes: &[u8]) -> String {
+fn sha256_hex(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes)
         .as_ref()
         .iter()
@@ -2828,7 +2832,7 @@ fn read_remote_snapshot(sftp: &Sftp, remote_path: &str) -> Result<RemoteFileSnap
     let revision = RemoteFileRevision {
         size: bytes.len() as u64,
         modified: downloaded.mtime,
-        sha256: editor_content_hash(&bytes),
+        sha256: sha256_hex(&bytes),
         resolved_path,
     };
     Ok(RemoteFileSnapshot {
@@ -3065,7 +3069,7 @@ async fn write_remote_file(
             Ok(RemoteFileRevision {
                 size: content.len() as u64,
                 modified: committed.mtime,
-                sha256: editor_content_hash(content.as_bytes()),
+                sha256: sha256_hex(content.as_bytes()),
                 resolved_path: destination.clone(),
             })
         })();
@@ -3315,6 +3319,7 @@ pub fn run() {
             let database =
                 storage::AppDatabase::initialize(app.handle()).map_err(std::io::Error::other)?;
             app.manage(database);
+            private_keys::init_events(app.handle());
             Ok(())
         })
         .manage(TerminalManager::default())
