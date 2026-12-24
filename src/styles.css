@@ -3055,6 +3055,10 @@ body.is-resizing-rows .system-dock {
   color: var(--fg);
 }
 
+.file-table tr[data-cut] td:first-child {
+  opacity: 0.55;
+}
+
 .file-table td:first-child span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3125,6 +3129,7 @@ body.is-resizing-rows .system-dock {
   white-space: nowrap;
 }
 
+.file-clipboard,
 .file-drop-status {
   min-width: 0;
   display: flex;
@@ -3134,6 +3139,32 @@ body.is-resizing-rows .system-dock {
   color: var(--accent-strong);
 }
 
+.file-clipboard {
+  font: 11px var(--font-body);
+}
+
+.file-clipboard svg {
+  flex: none;
+}
+
+.file-clipboard button {
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.file-clipboard button:hover {
+  background: var(--accent-soft);
+}
+
+.file-clipboard span,
 .file-drop-status span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3183,6 +3214,12 @@ body.is-resizing-rows .system-dock {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.file-context-menu kbd {
+  margin-left: auto;
+  font: 10px var(--font-mono);
+  color: var(--muted);
 }
 
 .file-context-menu button svg {

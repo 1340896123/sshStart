@@ -13,6 +13,9 @@ import {
   ChevronDown,
   ChevronUp,
   Clipboard,
+  ClipboardPaste,
+  Copy,
+  Scissors,
   FilePenLine,
   Folder,
   FolderOpen,
@@ -24,8 +27,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { directoryAfterPaste, isSameOrChild } from "../fileClipboard";
 import { formatBytes, isTauri, joinRemotePath, parentPath, uid } from "../lib";
-import type { RemoteFile, ServerProfile, SessionState, TransferRequest } from "../types";
+import type { FileClipboard, RemoteFile, ServerProfile, SessionState, TransferRequest } from "../types";
 
 interface Props {
   session: SessionState;
@@ -44,6 +48,7 @@ type FileListState = {
   pathDraft: string;
   files: RemoteFile[];
   loading: boolean;
+  loadingDirectory?: string;
   error: string;
   filter: string;
   selected?: string;
@@ -200,6 +205,10 @@ function SortGlyph({ active, direction }: { active: boolean; direction: SortDire
 
 export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   const paneRef = useRef<HTMLDivElement>(null);
+  const tableRef = useRef<HTMLDivElement>(null);
+  const pasteInFlight = useRef(false);
+  const lastPaste = useRef(session.filePaste);
+  const clipboard = session.fileClipboard;
   const selectedRowRef = useRef<HTMLTableRowElement>(null);
   const loadGenerations = useRef(new Map<string, symbol>());
   const serverRef = useRef(server);
@@ -245,7 +254,10 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     const isCurrent = () => serverRef.current === server && loadGenerations.current.get(listId) === generation;
     const inputPath = reveal ? path : path.trim();
     const normalizedPath = inputPath.startsWith("/") ? inputPath : `/${inputPath}`;
-    patchFileList(listId, reveal ? { loading: true, error: "" } : { loading: true, error: "", files: [], selected: undefined });
+    patchFileList(listId, {
+      loading: true, loadingDirectory: reveal ? undefined : normalizedPath, error: "",
+      ...(!reveal && { files: [], selected: undefined }),
+    });
     try {
       const location = await readFileLocation(server, normalizedPath, reveal);
       if (!isCurrent()) return;
@@ -263,7 +275,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     } catch (reason) {
       if (isCurrent()) patchFileList(listId, { error: String(reason) });
     } finally {
-      if (isCurrent()) patchFileList(listId, { loading: false });
+      if (isCurrent()) patchFileList(listId, { loading: false, loadingDirectory: undefined });
     }
   }, [onUpdate, patchFileList, server]);
 
@@ -289,6 +301,19 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     // Only a new link click should navigate the current file list.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.fileNavigation]);
+
+  useEffect(() => {
+    const paste = session.filePaste;
+    if (!paste || paste === lastPaste.current) return;
+    lastPaste.current = paste;
+    for (const list of fileLists) {
+      // Check the requested directory, not the one being left. Keep link navigation intact.
+      const directory = list.loading ? list.loadingDirectory : list.path;
+      if (!directory) continue;
+      const path = directoryAfterPaste(directory, paste);
+      if (path) void load(path, list.id);
+    }
+  }, [session.filePaste, fileLists, load]);
 
   useEffect(() => {
     if (contentView === "files") selectedRowRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -358,6 +383,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   }, [files, filter, sort]);
 
   const selectFile = (file: RemoteFile) => {
+    tableRef.current?.focus({ preventScroll: true });
     patchFileList(activeList.id, { selected: file.path });
     onUpdate({ selectedFile: file.path });
   };
@@ -565,7 +591,66 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     return void download(file);
   };
 
-  const canChange = isTauri() && !loading && !operation;
+  const canChange = isTauri() && !loading && !operation && !clipboard?.pending;
+  const canPaste = canChange && !!clipboard;
+
+  const capture = (action: FileClipboard["action"], file: RemoteFile) => {
+    if (canChange) onUpdate({ fileClipboard: { action, file } });
+  };
+
+  const clearClipboardFor = (file: RemoteFile) => {
+    if (clipboard && isSameOrChild(clipboard.file.path, file.path)) {
+      onUpdate({ fileClipboard: undefined });
+    }
+  };
+
+  const paste = async (destinationDir: string) => {
+    if (!clipboard || !canPaste || pasteInFlight.current) return;
+    const { file, action } = clipboard;
+    const cut = action === "cut";
+    const listId = activeList.id;
+    const generation = loadGenerations.current.get(listId);
+    pasteInFlight.current = true;
+    onUpdate({ fileClipboard: { ...clipboard, pending: true } });
+    try {
+      const destination = await invoke<string>("paste_remote_path", {
+        server, sourcePath: file.path, destinationDir, isDir: file.isDir, cut,
+      });
+      onUpdate({
+        fileClipboard: cut ? undefined : clipboard,
+        filePaste: { destination, movedFrom: cut ? file.path : undefined },
+      });
+    } catch (reason) {
+      onUpdate({ fileClipboard: clipboard });
+      if (serverRef.current === server && generation === loadGenerations.current.get(listId)) {
+        patchFileList(listId, { error: String(reason) });
+      }
+    } finally {
+      pasteInFlight.current = false;
+    }
+  };
+
+  const handleFileKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (contentView !== "files" || prompt || event.defaultPrevented || event.nativeEvent.isComposing
+      || (event.target as HTMLElement).closest("input, textarea, [contenteditable], dialog, .editor-panel")) return;
+    if (event.key === "Escape" && !menu && clipboard && !clipboard.pending) {
+      onUpdate({ fileClipboard: undefined });
+      return;
+    }
+    if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey || event.repeat) return;
+    const key = event.key.toLowerCase();
+    if (key === "v" && canPaste) {
+      void paste(activeList.path);
+    } else if ((key === "c" || key === "x") && canChange) {
+      const file = visibleFiles.find((item) => item.path === selected);
+      if (!file) return;
+      capture(key === "c" ? "copy" : "cut", file);
+    } else return;
+    setMenu(undefined);
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
   const extractFolder = useMemo(() => extractionFolder(menu?.file, files), [menu, files]);
 
   const change = async (label: string, perform: () => Promise<void | "deleted" | "notEmpty">, onNotEmpty?: () => void) => {
@@ -602,9 +687,13 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   const remove = (target?: RemoteFile) => {
     const file = target ?? files.find((item) => item.path === selected);
     if (!file || !canChange) return;
-    const request = (recursive: boolean) => invoke<"deleted" | "notEmpty">("delete_remote_path", {
-      server, path: file.path, isDir: file.isDir, recursive,
-    });
+    const request = async (recursive: boolean) => {
+      const result = await invoke<"deleted" | "notEmpty">("delete_remote_path", {
+        server, path: file.path, isDir: file.isDir, recursive,
+      });
+      if (result === "deleted") clearClipboardFor(file);
+      return result;
+    };
     const ask = () => setPrompt({
       title: file.isDir ? "删除非空目录" : "删除文件",
       path: file.path,
@@ -624,9 +713,10 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
       onConfirm: (name) => {
         if (name === file.name) return;
         const targetPath = joinRemotePath(parentPath(file.path), name);
-        void change("正在重命名 " + file.name, () => invoke<void>("rename_remote_path", {
-          server, sourcePath: file.path, targetPath,
-        }));
+        void change("正在重命名 " + file.name, async () => {
+          await invoke<void>("rename_remote_path", { server, sourcePath: file.path, targetPath });
+          clearClipboardFor(file);
+        });
       },
     });
   };
@@ -689,7 +779,9 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   const handleMenuAction = (action: FileMenuAction) => {
     const file = menu?.file;
     setMenu(undefined);
+    tableRef.current?.focus({ preventScroll: true });
     switch (action) {
+      case "paste": return void paste(file?.isDir ? file.path : activeList.path);
       case "createFile": return create(false);
       case "createFolder": return create(true);
       case "upload": return void upload();
@@ -701,6 +793,8 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
       case "open": return openFile(file);
       case "newTab": return addFileList(file.path);
       case "download": return void download(file);
+      case "cut":
+      case "copy": return capture(action, file);
       case "copyName": return void copyText(file.name);
       case "rename": return rename(file);
       case "compress": return compress(file);
@@ -713,6 +807,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   };
 
   const activateFileList = (list: FileListState) => {
+    tableRef.current?.focus({ preventScroll: true });
     if (list.id === activeList.id) return;
     activeListIdRef.current = list.id;
     setActiveListId(list.id);
@@ -722,6 +817,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   };
 
   const addFileList = (path = activeList.path) => {
+    tableRef.current?.focus({ preventScroll: true });
     const next = createFileListState(uid("file-list"), path);
     activeListIdRef.current = next.id;
     setFileLists((current) => [...current, next]);
@@ -756,7 +852,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   ];
 
   return (
-    <div ref={paneRef} className={`pane file-pane ${dropTarget ? "drag-active" : ""} ${editorTabs.length > 0 ? "has-editors" : ""}`}>
+    <div ref={paneRef} onKeyDown={handleFileKey} className={`pane file-pane ${dropTarget ? "drag-active" : ""} ${editorTabs.length > 0 ? "has-editors" : ""}`}>
       <div className="pane-header">
         <div className="pane-title"><Folder size={14} /><span>文件</span></div>
         <label className="file-search file-header-search">
@@ -771,6 +867,11 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
         <span className="header-spacer" />
         <button className="icon-button quiet" title="上传文件" onClick={() => void upload()}><ArrowUpToLine size={13} /></button>
         <button className="icon-button quiet" title="下载选中文件" disabled={!selected || files.find((file) => file.path === selected)?.isDir} onClick={() => void download()}><ArrowDownToLine size={13} /></button>
+        {clipboard && (
+          <button className="icon-button quiet" title="粘贴到当前目录 (Ctrl+V)" disabled={!canPaste} onClick={() => void paste(activeList.path)}>
+            <ClipboardPaste size={13} />
+          </button>
+        )}
         <button className="icon-button quiet" title="新建文件夹" disabled={!canChange} onClick={() => create(true)}><FolderPlus size={13} /></button>
         <button className="icon-button quiet danger-hover" title="删除" disabled={!selected || !canChange} onClick={() => remove()}><Trash2 size={13} /></button>
         <button className={`icon-button quiet ${loading ? "spinning" : ""}`} title="刷新" onClick={() => void load(activeList.path, activeList.id)}><RefreshCw size={13} /></button>
@@ -878,7 +979,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
         </div>
       )}
       {contentView !== "editor" && (error ? <div className="pane-error">无法完成操作：{error}<button onClick={() => patchFileList(activeList.id, { error: "" })}>关闭</button></div> : (
-        <div className="file-table-wrap" onContextMenu={(event) => openMenu(event)}>
+        <div ref={tableRef} className="file-table-wrap" tabIndex={0} onContextMenu={(event) => openMenu(event)}>
           <table className="file-table">
             <colgroup>
               {columns.map((column) => <col key={column.key} style={{ width: columnWidths[column.key] }} />)}
@@ -902,6 +1003,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
                   key={file.path}
                   ref={selected === file.path ? selectedRowRef : undefined}
                   className={selected === file.path ? "selected" : ""}
+                  data-cut={clipboard?.action === "cut" && clipboard.file.path === file.path ? true : undefined}
                   onClick={() => selectFile(file)}
                   onDoubleClick={() => openFile(file)}
                   onContextMenu={(event) => openMenu(event, file)}
@@ -927,10 +1029,20 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
       <div className="file-footer">
         {operation ? (
           <span className="file-drop-status" title={operation} role="status"><span>{operation}</span></span>
-        ) : dropUploadStatus ? (
+        ) : dropUploadStatus && !clipboard?.pending ? (
           <span className="file-drop-status" title={dropUploadStatus} role="status" aria-live="polite">
             <ArrowUpToLine size={10} />
             <span>{dropUploadStatus}</span>
+          </span>
+        ) : clipboard ? (
+          <span className="file-clipboard" title={clipboard.file.path} role="status">
+            {clipboard.action === "cut" ? <Scissors size={11} /> : <Copy size={11} />}
+            <span>{clipboard.pending ? "正在粘贴" : clipboard.action === "cut" ? "已剪切" : "已复制"} {clipboard.file.name}</span>
+            {!clipboard.pending && (
+              <button type="button" title="清空文件剪贴板 (Esc)" onClick={() => onUpdate({ fileClipboard: undefined })}>
+                <X size={11} />
+              </button>
+            )}
           </span>
         ) : editorTabs.length > 0 && (
           <span className="file-editor-status">
@@ -946,6 +1058,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
           menu={menu}
           editable={!!menu.file && isCommonTextFile(menu.file)}
           canChange={canChange}
+          canPaste={canPaste}
           extractFolder={extractFolder}
           onAction={handleMenuAction}
         />
