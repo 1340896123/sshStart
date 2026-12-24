@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { FileActionDialog, type FileActionPrompt } from "./FileActionDialog";
+import { FileContextMenu, extractionFolder, type FileMenuAction, type FileMenuState } from "./FileContextMenu";
 import { FileEditor } from "./FileEditor";
 import {
   ArrowDownToLine,
@@ -11,14 +13,11 @@ import {
   ChevronDown,
   ChevronUp,
   Clipboard,
-  Download,
-  FileArchive,
   FilePenLine,
   Folder,
   FolderOpen,
   FolderPlus,
   Home,
-  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -38,7 +37,6 @@ interface Props {
 type SortKey = "name" | "size" | "modified" | "permissions";
 type SortDirection = "asc" | "desc";
 type ColumnWidths = Record<SortKey, number>;
-type MenuState = { x: number; y: number; file?: RemoteFile };
 type EditorTab = { key: string; file: RemoteFile; dirty: boolean };
 type FileListState = {
   id: string;
@@ -147,7 +145,7 @@ function isCommonTextFile(file: RemoteFile) {
 function fileIconName(file: RemoteFile): FileIconName {
   if (file.isDir) return "folder";
   const extension = fileExtension(file.name);
-  if (/^(7z|bz2|gz|rar|tar|tgz|xz|zip)$/.test(extension)) return "archive";
+  if (/^(7z|bz2|gz|rar|tar|tbz2?|tgz|txz|xz|zip)$/.test(extension)) return "archive";
   if (/^(avif|bmp|gif|ico|jpe?g|png|svg|webp)$/.test(extension)) return "image";
   if (/^(md|markdown)$/.test(extension)) return "markdown";
   if (/^(json|jsonc)$/.test(extension)) return "json";
@@ -212,7 +210,9 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   ]);
   const [activeListId, setActiveListId] = useState(initialListIdRef.current);
   const activeListIdRef = useRef(activeListId);
-  const [menu, setMenu] = useState<MenuState>();
+  const [menu, setMenu] = useState<FileMenuState>();
+  const [prompt, setPrompt] = useState<FileActionPrompt>();
+  const [operation, setOperation] = useState<string>();
   const [editorTabs, setEditorTabs] = useState<EditorTab[]>([]);
   const [activeEditorKey, setActiveEditorKey] = useState<string>();
   const [contentView, setContentView] = useState<"files" | "editor">("files");
@@ -239,6 +239,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
 
   const load = useCallback(async (path: string, listId = activeListIdRef.current, reveal = false) => {
     if (serverRef.current !== server) return;
+    if (activeListIdRef.current === listId) setMenu(undefined);
     const generation = Symbol();
     loadGenerations.current.set(listId, generation);
     const isCurrent = () => serverRef.current === server && loadGenerations.current.get(listId) === generation;
@@ -272,6 +273,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     activeListIdRef.current = initialList.id;
     setFileLists([initialList]);
     setActiveListId(initialList.id);
+    setPrompt(undefined);
     setMenu(undefined);
     void load(session.cwd, initialList.id);
     return () => { loadGenerations.current.clear(); };
@@ -329,9 +331,12 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(undefined);
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
+    window.addEventListener("keydown", onKey);
     window.addEventListener("pointerdown", close);
     window.addEventListener("blur", close);
     return () => {
+      window.removeEventListener("keydown", onKey);
       window.removeEventListener("pointerdown", close);
       window.removeEventListener("blur", close);
     };
@@ -560,86 +565,87 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     return void download(file);
   };
 
-  const createFolder = async () => {
-    const listId = activeList.id;
-    const currentPath = activeList.path;
-    const name = prompt("新文件夹名称");
-    if (!name?.trim()) return;
-    if (name.includes("/")) {
-      patchFileList(listId, { error: "文件夹名称不能包含 /。" });
-      return;
-    }
-    const path = joinRemotePath(currentPath, name.trim());
+  const canChange = isTauri() && !loading && !operation;
+  const extractFolder = useMemo(() => extractionFolder(menu?.file, files), [menu, files]);
+
+  const change = async (label: string, perform: () => Promise<void | "deleted" | "notEmpty">, onNotEmpty?: () => void) => {
+    if (!canChange) return;
+    const { id, path } = activeList;
+    const generation = loadGenerations.current.get(id);
+    const current = () => serverRef.current === server && generation === loadGenerations.current.get(id);
+    setOperation(label);
     try {
-      if (isTauri()) await invoke("create_directory", { server, path });
-      else patchFileList(listId, (current) => ({
-        files: [{ name: name.trim(), path, isDir: true, size: 0, permissions: "drwxr-xr-x", modified: Math.floor(Date.now() / 1000) }, ...current.files],
-      }));
-      if (isTauri()) await load(currentPath, listId);
+      const result = await perform();
+      if (!current()) return;
+      if (result === "notEmpty") {
+        if (activeListIdRef.current === id) onNotEmpty?.();
+        return;
+      }
+      await load(path, id);
     } catch (reason) {
-      patchFileList(listId, { error: String(reason) });
+      if (current()) patchFileList(id, { error: String(reason) });
+    } finally {
+      setOperation(undefined);
     }
   };
 
-  const remove = async (target?: RemoteFile) => {
-    const listId = activeList.id;
-    const currentPath = activeList.path;
+  const create = (directory: boolean) => {
+    const title = directory ? "新建文件夹" : "新建文件";
+    setPrompt({
+      title, path: activeList.path, initialName: "", confirmLabel: "创建",
+      onConfirm: (name) => void change(title, () => invoke<void>(directory ? "create_directory" : "create_remote_file", {
+        server, path: joinRemotePath(activeList.path, name),
+      })),
+    });
+  };
+
+  const remove = (target?: RemoteFile) => {
     const file = target ?? files.find((item) => item.path === selected);
-    if (!file || !confirm(`删除 ${file.name}？此操作不可撤销。`)) return;
-    try {
-      if (isTauri()) await invoke("delete_remote_path", { server, path: file.path, isDir: file.isDir });
-      else patchFileList(listId, (current) => ({ files: current.files.filter((item) => item.path !== file.path) }));
-      patchFileList(listId, { selected: undefined });
-      if (activeListIdRef.current === listId) onUpdate({ selectedFile: undefined });
-      if (isTauri()) await load(currentPath, listId);
-    } catch (reason) {
-      patchFileList(listId, { error: String(reason) });
-    }
+    if (!file || !canChange) return;
+    const request = (recursive: boolean) => invoke<"deleted" | "notEmpty">("delete_remote_path", {
+      server, path: file.path, isDir: file.isDir, recursive,
+    });
+    const ask = () => setPrompt({
+      title: file.isDir ? "删除非空目录" : "删除文件",
+      path: file.path,
+      message: file.isDir
+        ? "此目录非空，是否删除该目录及其中的全部文件和子目录？此操作不可撤销。"
+        : "确定删除这个文件吗？此操作不可撤销。",
+      confirmLabel: file.isDir ? "全部删除" : "删除",
+      onConfirm: () => void change("正在删除 " + file.name, () => request(file.isDir)),
+    });
+    if (file.isDir) void change("正在检查 " + file.name, () => request(false), ask);
+    else ask();
   };
 
-  const rename = async (file: RemoteFile) => {
-    const listId = activeList.id;
-    const currentPath = activeList.path;
-    const name = prompt("重命名", file.name)?.trim();
-    if (!name || name === file.name) return;
-    if (name.includes("/")) {
-      patchFileList(listId, { error: "名称不能包含 /。" });
-      return;
-    }
-    const targetPath = joinRemotePath(parentPath(file.path), name);
-    try {
-      if (isTauri()) await invoke("rename_remote_path", { server, sourcePath: file.path, targetPath });
-      else patchFileList(listId, (current) => ({
-        files: current.files.map((item) => item.path === file.path ? { ...item, name, path: targetPath } : item),
-      }));
-      if (isTauri()) await load(currentPath, listId);
-    } catch (reason) {
-      patchFileList(listId, { error: String(reason) });
-    }
+  const rename = (file: RemoteFile) => {
+    setPrompt({
+      title: "重命名", path: file.path, initialName: file.name, confirmLabel: "重命名",
+      onConfirm: (name) => {
+        if (name === file.name) return;
+        const targetPath = joinRemotePath(parentPath(file.path), name);
+        void change("正在重命名 " + file.name, () => invoke<void>("rename_remote_path", {
+          server, sourcePath: file.path, targetPath,
+        }));
+      },
+    });
   };
 
-  const compress = async (file: RemoteFile) => {
-    const listId = activeList.id;
-    const currentPath = activeList.path;
-    const archiveName = `${file.name}.tar.gz`;
-    const archivePath = joinRemotePath(parentPath(file.path), archiveName);
-    if (files.some((item) => item.path === archivePath) && !confirm(`覆盖 ${archiveName}？`)) return;
-    try {
-      if (isTauri()) await invoke("compress_remote_path", { server, sourcePath: file.path, archivePath });
-      else patchFileList(listId, (current) => ({
-        files: [...current.files, { name: archiveName, path: archivePath, isDir: false, size: 0, permissions: "-rw-r--r--", modified: Math.floor(Date.now() / 1000) }],
-      }));
-      if (isTauri()) await load(currentPath, listId);
-    } catch (reason) {
-      patchFileList(listId, { error: String(reason) });
-    }
+  const compress = (file: RemoteFile) => {
+    const archivePath = file.path + ".tar.gz";
+    const start = () => void change("正在压缩 " + file.name, () => invoke<void>("compress_remote_path", {
+      server, sourcePath: file.path, archivePath,
+    }));
+    if (files.some((item) => item.path === archivePath)) {
+      setPrompt({ title: "覆盖压缩包", path: archivePath, message: "压缩包已存在，确定覆盖吗？", confirmLabel: "覆盖", onConfirm: start });
+    } else start();
   };
 
-  const copyPath = async (path: string) => {
+  const copyText = async (text: string) => {
     try {
-      await navigator.clipboard.writeText(path);
+      await navigator.clipboard.writeText(text);
     } catch (reason) {
-      patchFileList(activeList.id, { error: `复制路径失败：${String(reason)}` });
+      patchFileList(activeList.id, { error: "复制失败：" + String(reason) });
     }
   };
 
@@ -677,13 +683,33 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     event.preventDefault();
     event.stopPropagation();
     if (file) selectFile(file);
-    const width = 188;
-    const height = file ? 282 : 126;
-    setMenu({
-      x: Math.max(6, Math.min(event.clientX, window.innerWidth - width - 6)),
-      y: Math.max(6, Math.min(event.clientY, window.innerHeight - height - 6)),
-      file,
-    });
+    setMenu({ x: event.clientX, y: event.clientY, file });
+  };
+
+  const handleMenuAction = (action: FileMenuAction) => {
+    const file = menu?.file;
+    setMenu(undefined);
+    switch (action) {
+      case "createFile": return create(false);
+      case "createFolder": return create(true);
+      case "upload": return void upload();
+      case "refresh": return void load(activeList.path);
+      case "copyPath": return void copyText(file?.path ?? activeList.path);
+    }
+    if (!file) return;
+    switch (action) {
+      case "open": return openFile(file);
+      case "newTab": return addFileList(file.path);
+      case "download": return void download(file);
+      case "copyName": return void copyText(file.name);
+      case "rename": return rename(file);
+      case "compress": return compress(file);
+      case "delete": return remove(file);
+      case "extract":
+        if (extractFolder) void change("正在解压 " + file.name, () => invoke<void>("extract_remote_archive", {
+          server, archivePath: file.path, destinationPath: joinRemotePath(parentPath(file.path), extractFolder),
+        }));
+    }
   };
 
   const activateFileList = (list: FileListState) => {
@@ -695,12 +721,13 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     onUpdate({ cwd: list.path, selectedFile: list.selected });
   };
 
-  const addFileList = () => {
-    const next = createFileListState(uid("file-list"), activeList.path);
+  const addFileList = (path = activeList.path) => {
+    const next = createFileListState(uid("file-list"), path);
     activeListIdRef.current = next.id;
     setFileLists((current) => [...current, next]);
     setActiveListId(next.id);
     setMenu(undefined);
+    setContentView("files");
     onUpdate({ cwd: next.path, selectedFile: undefined });
     void load(next.path, next.id);
   };
@@ -717,6 +744,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     activeListIdRef.current = next.id;
     setActiveListId(next.id);
     setMenu(undefined);
+    setContentView("files");
     onUpdate({ cwd: next.path, selectedFile: next.selected });
   };
 
@@ -743,8 +771,8 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
         <span className="header-spacer" />
         <button className="icon-button quiet" title="上传文件" onClick={() => void upload()}><ArrowUpToLine size={13} /></button>
         <button className="icon-button quiet" title="下载选中文件" disabled={!selected || files.find((file) => file.path === selected)?.isDir} onClick={() => void download()}><ArrowDownToLine size={13} /></button>
-        <button className="icon-button quiet" title="新建文件夹" onClick={() => void createFolder()}><FolderPlus size={13} /></button>
-        <button className="icon-button quiet danger-hover" title="删除" disabled={!selected} onClick={() => void remove()}><Trash2 size={13} /></button>
+        <button className="icon-button quiet" title="新建文件夹" disabled={!canChange} onClick={() => create(true)}><FolderPlus size={13} /></button>
+        <button className="icon-button quiet danger-hover" title="删除" disabled={!selected || !canChange} onClick={() => remove()}><Trash2 size={13} /></button>
         <button className={`icon-button quiet ${loading ? "spinning" : ""}`} title="刷新" onClick={() => void load(activeList.path, activeList.id)}><RefreshCw size={13} /></button>
       </div>
       <div className="file-list-tabs" role="tablist" aria-label="文件目录列表">
@@ -776,7 +804,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
             </div>
           ))}
         </div>
-        <button className="file-list-add" type="button" title="新增文件列表" aria-label="新增文件列表" onClick={addFileList}>
+        <button className="file-list-add" type="button" title="新增文件列表" aria-label="新增文件列表" onClick={() => addFileList()}>
           <Plus size={12} />
         </button>
       </div>
@@ -830,7 +858,7 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
             }}
           />
         </label>
-        <button className="icon-button quiet path-copy-button" type="button" title="复制当前路径" aria-label="复制当前路径" onClick={() => void copyPath(activeList.path)}>
+        <button className="icon-button quiet path-copy-button" type="button" title="复制当前路径" aria-label="复制当前路径" onClick={() => void copyText(activeList.path)}>
           <Clipboard size={12} />
         </button>
       </div>
@@ -897,7 +925,9 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
         </div>
       )}
       <div className="file-footer">
-        {dropUploadStatus ? (
+        {operation ? (
+          <span className="file-drop-status" title={operation} role="status"><span>{operation}</span></span>
+        ) : dropUploadStatus ? (
           <span className="file-drop-status" title={dropUploadStatus} role="status" aria-live="polite">
             <ArrowUpToLine size={10} />
             <span>{dropUploadStatus}</span>
@@ -912,36 +942,15 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
       </div>
 
       {menu && (
-        <div className="file-context-menu" role="menu" style={{ left: menu.x, top: menu.y }} onPointerDown={(event) => event.stopPropagation()}>
-          {menu.file ? (
-            <>
-              {menu.file.isDir ? (
-                <button role="menuitem" onClick={() => { setMenu(undefined); void load(menu.file!.path); }}><FolderOpen size={13} />打开</button>
-              ) : (
-                <>
-                  {isCommonTextFile(menu.file) && (
-                    <button role="menuitem" onClick={() => { setMenu(undefined); void openEditor(menu.file!); }}><FilePenLine size={13} />编辑</button>
-                  )}
-                  <button role="menuitem" onClick={() => { setMenu(undefined); void download(menu.file); }}><Download size={13} />下载</button>
-                </>
-              )}
-              <button role="menuitem" onClick={() => { setMenu(undefined); void rename(menu.file!); }}><Pencil size={13} />重命名</button>
-              <button role="menuitem" onClick={() => { setMenu(undefined); void copyPath(menu.file!.path); }}><Clipboard size={13} />复制路径</button>
-              <span className="context-separator" />
-              <button role="menuitem" onClick={() => { setMenu(undefined); void compress(menu.file!); }}><FileArchive size={13} />压缩为 .tar.gz</button>
-              <button role="menuitem" onClick={() => { setMenu(undefined); void createFolder(); }}><FolderPlus size={13} />新建文件夹</button>
-              <span className="context-separator" />
-              <button role="menuitem" className="danger" onClick={() => { setMenu(undefined); void remove(menu.file); }}><Trash2 size={13} />删除</button>
-            </>
-          ) : (
-            <>
-              <button role="menuitem" onClick={() => { setMenu(undefined); void upload(); }}><ArrowUpToLine size={13} />上传文件</button>
-              <button role="menuitem" onClick={() => { setMenu(undefined); void createFolder(); }}><FolderPlus size={13} />新建文件夹</button>
-              <button role="menuitem" onClick={() => { setMenu(undefined); void load(activeList.path, activeList.id); }}><RefreshCw size={13} />刷新</button>
-            </>
-          )}
-        </div>
+        <FileContextMenu
+          menu={menu}
+          editable={!!menu.file && isCommonTextFile(menu.file)}
+          canChange={canChange}
+          extractFolder={extractFolder}
+          onAction={handleMenuAction}
+        />
       )}
+      {prompt && <FileActionDialog prompt={prompt} onClose={() => setPrompt(undefined)} />}
     </div>
   );
 }

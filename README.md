@@ -16,7 +16,7 @@ The desktop product, window title, and executable are named `sshStar` (`sshStar.
 
 - Server profiles grouped by environment, with password or private-key authentication
 - Native Rust SSH PTY sessions rendered with xterm.js
-- SFTP directory browsing, upload, download, create-folder, and delete operations
+- SFTP directory browsing, upload, download, file and folder creation, renaming, compression, extraction, and deletion
 - OpenAI-compatible assistant with SSH command tools and visible reasoning summaries
 - Configurable AI tool catalog in settings: terminal jobs, file/SFTP, system metrics, process/network diagnostics, Docker/systemd, logs, snippets, and risk checks
 - High-risk AI command blocking; explicit `/run <command>` remains available to the operator
@@ -24,6 +24,12 @@ The desktop product, window title, and executable are named `sshStar` (`sshStar.
 - Secrets stored in the operating-system credential vault; all SQLite app state is encrypted at rest
 - Optional end-to-end cloud sync for server profiles, settings, and referenced SSH private keys; the cloud receives only AES-256-GCM ciphertext
 - SSH host-key verification through `~/.ssh/known_hosts`, including trust on first use
+
+## 远程文件管理
+
+在远程文件列表中右键可复制名称或路径、新建文件和文件夹、在新标签页打开目录。右键菜单和工具栏的删除操作一致。空目录直接删除，非空目录确认后才删除全部内容，普通文件单独确认。删除目录时不会跟随其中的符号链接。若中途遇到权限或网络错误，已删除的内容无法恢复。
+
+右键压缩包可直接解压到同级的新目录，遇到同名项时自动加序号。远端需要 Python 3 和 SSH 命令执行权限。支持 ZIP、TAR、TAR.GZ、TAR.BZ2、TAR.XZ 及单文件 GZ、BZ2、XZ。包含链接、特殊文件或越界路径的压缩包会被拒绝。
 
 ## Run
 
