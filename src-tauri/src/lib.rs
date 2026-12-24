@@ -2,6 +2,7 @@ mod ai;
 mod command;
 mod cloud_sync;
 mod crypto;
+mod file_actions;
 #[cfg(test)]
 mod known_hosts_tests;
 mod private_keys;
@@ -1967,18 +1968,23 @@ fn stop_terminal(manager: State<'_, TerminalManager>, session_id: String) -> Res
 }
 
 fn read_directory(sftp: &Sftp, path: &Path) -> Result<Vec<RemoteFile>, String> {
+    // Preserve literal backslashes in Unix filenames so that a deletion
+    // cannot target a different path after separator normalization.
+    let parent = path.to_string_lossy();
+    #[cfg(windows)]
+    let parent = parent.replace('\\', "/");
     let mut entries = sftp
         .readdir(path)
         .map_err(|error| format!("读取目录失败: {error}"))?
         .into_iter()
         .filter_map(|(entry_path, stat)| {
             let name = entry_path.file_name()?.to_string_lossy().into_owned();
-            if name == "." || name == ".." {
+            if name == "." || name == ".." || entry_path.parent() != Some(path) {
                 return None;
             }
             let is_dir = stat.is_dir();
             Some(RemoteFile {
-                path: entry_path.to_string_lossy().replace('\\', "/"),
+                path: format!("{}/{}", parent.trim_end_matches('/'), name),
                 name,
                 is_dir,
                 size: stat.size.unwrap_or(0),
@@ -3140,29 +3146,6 @@ async fn create_directories(server: ServerProfile, mut paths: Vec<String>) -> Re
 }
 
 #[tauri::command]
-async fn delete_remote_path(
-    server: ServerProfile,
-    path: String,
-    is_dir: bool,
-) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let session = connect_ssh(&server)?;
-        let sftp = session
-            .sftp()
-            .map_err(|error| format!("SFTP 初始化失败: {error}"))?;
-        if is_dir {
-            sftp.rmdir(Path::new(&path))
-                .map_err(|error| format!("删除目录失败（目录必须为空）: {error}"))
-        } else {
-            sftp.unlink(Path::new(&path))
-                .map_err(|error| format!("删除文件失败: {error}"))
-        }
-    })
-    .await
-    .map_err(|error| format!("删除任务失败: {error}"))?
-}
-
-#[tauri::command]
 async fn rename_remote_path(
     server: ServerProfile,
     source_path: String,
@@ -3382,7 +3365,9 @@ pub fn run() {
             system_icons::get_system_file_icons,
             create_directory,
             create_directories,
-            delete_remote_path,
+            file_actions::create_remote_file,
+            file_actions::delete_remote_path,
+            file_actions::extract_remote_archive,
             rename_remote_path,
             compress_remote_path,
             run_ssh_command,
