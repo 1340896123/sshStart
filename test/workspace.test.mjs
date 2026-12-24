@@ -96,15 +96,15 @@ test("authenticated key paths reach open tabs, local persistence and pending clo
     source: { host, port, username, privateKeyPath },
   };
   const login = () => listeners.get("ssh-login-keys")({ payload: { updates: [update], warnings: [] } });
-  const saves = () => h.calls.filter(call => call.command === "save_servers");
+  const saves = () => h.calls.filter(call => call.command === "save_app_changes" && call.args.changes.servers);
   await act(login);
   assert.equal(h.component("TerminalPane").props.session.id, sessionId);
   assert.equal(h.component("TerminalPane").props.server.privateKeyPath, update.privateKeyPath);
   assert.equal(h.component("SystemDock").props.filePane.props.server.privateKeyPath, update.privateKeyPath);
-  assert.equal(saves().at(-1).args.servers[0].privateKeyPath, update.privateKeyPath);
-  assert.equal(saves().at(-1).args.servers[0].passphrase, undefined);
-  const meta = h.calls.filter(call => call.command === "save_sync_metadata").at(-1);
-  assert.deepEqual(meta.args.syncMeta.pending.serverIds, [server.id]);
+  assert.equal(saves().at(-1).args.changes.servers[0].privateKeyPath, update.privateKeyPath);
+  assert.equal(saves().at(-1).args.changes.servers[0].passphrase, undefined);
+  const meta = h.calls.filter(call => call.command === "save_app_changes" && call.args.changes.syncMeta).at(-1);
+  assert.deepEqual(meta.args.changes.syncMeta.pending.serverIds, [server.id]);
   const count = saves().length;
   await act(login);
   assert.equal(saves().length, count);

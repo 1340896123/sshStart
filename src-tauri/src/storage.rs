@@ -1,7 +1,7 @@
 use crate::cloud_sync::{make_server_key_paths_portable, resolve_server_key_paths};
 use crate::crypto::{decrypt_json, encrypt_json, ensure_key, sshstar_directory};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::sync::Mutex;
@@ -61,20 +61,28 @@ impl AppDatabase {
         raw.map(|value| decrypt_json(&value)).transpose()
     }
 
-    fn write_value(&self, key: &str, value: &Value) -> Result<(), String> {
-        let serialized = encrypt_json(value)?;
-        let connection = self
+    fn write_changes(&self, changes: Vec<(&str, Value)>) -> Result<(), String> {
+        let encrypted = changes
+            .into_iter()
+            .map(|(key, value)| encrypt_json(&value).map(|data| (key, data)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut connection = self
             .connection
             .lock()
             .map_err(|_| "SQLite 状态锁已损坏".to_string())?;
-        connection
-            .execute(
-                "INSERT INTO app_state (key, value) VALUES (?1, ?2)
+        let transaction = connection.transaction().map_err(|e| e.to_string())?;
+        for (key, value) in encrypted {
+            transaction
+                .execute(
+                    "INSERT INTO app_state (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, serialized],
-            )
-            .map_err(|error| format!("写入 SQLite 状态失败: {error}"))?;
-        Ok(())
+                    params![key, value],
+                )
+                .map_err(|error| format!("写入 SQLite 状态失败: {error}"))?;
+        }
+        transaction
+            .commit()
+            .map_err(|e| format!("保存同步状态失败: {e}"))
     }
 }
 
@@ -170,67 +178,52 @@ pub fn load_app_state(database: State<'_, AppDatabase>) -> Result<AppStorageStat
     })
 }
 
-#[tauri::command]
-pub fn save_servers(
-    database: State<'_, AppDatabase>,
-    mut servers: Vec<Value>,
-) -> Result<(), String> {
-    servers.iter_mut().for_each(strip_secret_fields);
-    make_server_key_paths_portable(&mut servers, &sshstar_directory()?)?;
-    database.write_value(SERVERS_KEY, &Value::Array(servers))
+// Persist a changed category and its acknowledged versions in the same transaction.
+// A crash must never leave a newer download cursor than the stored conversations.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppChanges {
+    servers: Option<Vec<Value>>,
+    deleted_server_ids: Option<Vec<String>>,
+    saved_groups: Option<Vec<String>>,
+    ai_config: Option<Value>,
+    ai_conversations: Option<Vec<Value>>,
+    collapsed_groups: Option<Vec<String>>,
+    sync_meta: Option<Value>,
 }
 
 #[tauri::command]
-pub fn save_deleted_server_ids(
+pub fn save_app_changes(
     database: State<'_, AppDatabase>,
-    server_ids: Vec<String>,
+    changes: AppChanges,
 ) -> Result<(), String> {
-    database.write_value(
-        DELETED_SERVER_IDS_KEY,
-        &Value::Array(server_ids.into_iter().map(Value::String).collect()),
-    )
-}
-
-#[tauri::command]
-pub fn save_server_groups(
-    database: State<'_, AppDatabase>,
-    groups: Vec<String>,
-) -> Result<(), String> {
-    database.write_value(
-        SERVER_GROUPS_KEY,
-        &Value::Array(groups.into_iter().map(Value::String).collect()),
-    )
-}
-
-#[tauri::command]
-pub fn save_ai_config(database: State<'_, AppDatabase>, mut config: Value) -> Result<(), String> {
-    strip_ai_secret(&mut config);
-    database.write_value(AI_CONFIG_KEY, &config)
-}
-
-#[tauri::command]
-pub fn save_ai_conversations(
-    database: State<'_, AppDatabase>,
-    conversations: Vec<Value>,
-) -> Result<(), String> {
-    database.write_value(AI_CONVERSATIONS_KEY, &Value::Array(conversations))
-}
-
-#[tauri::command]
-pub fn save_collapsed_groups(
-    database: State<'_, AppDatabase>,
-    groups: Vec<String>,
-) -> Result<(), String> {
-    database.write_value(
-        COLLAPSED_GROUPS_KEY,
-        &Value::Array(groups.into_iter().map(Value::String).collect()),
-    )
-}
-
-#[tauri::command]
-pub fn save_sync_metadata(
-    database: State<'_, AppDatabase>,
-    sync_meta: Value,
-) -> Result<(), String> {
-    database.write_value(SYNC_METADATA_KEY, &sync_meta)
+    let mut values = vec![];
+    if let Some(mut servers) = changes.servers {
+        servers.iter_mut().for_each(strip_secret_fields);
+        make_server_key_paths_portable(&mut servers, &sshstar_directory()?)?;
+        values.push((SERVERS_KEY, Value::Array(servers)));
+    }
+    if let Some(mut config) = changes.ai_config {
+        strip_ai_secret(&mut config);
+        values.push((AI_CONFIG_KEY, config));
+    }
+    if let Some(conversations) = changes.ai_conversations {
+        values.push((AI_CONVERSATIONS_KEY, Value::Array(conversations)));
+    }
+    if let Some(metadata) = changes.sync_meta {
+        values.push((SYNC_METADATA_KEY, metadata));
+    }
+    for (key, items) in [
+        (DELETED_SERVER_IDS_KEY, changes.deleted_server_ids),
+        (SERVER_GROUPS_KEY, changes.saved_groups),
+        (COLLAPSED_GROUPS_KEY, changes.collapsed_groups),
+    ] {
+        if let Some(items) = items {
+            values.push((
+                key,
+                Value::Array(items.into_iter().map(Value::String).collect()),
+            ));
+        }
+    }
+    database.write_changes(values)
 }

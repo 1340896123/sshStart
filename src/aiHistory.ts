@@ -1,5 +1,4 @@
 import type { AiMessage, AiModelSettings, ServerProfile } from "./types";
-import { saveAiConversations } from "./storage";
 
 export interface AiConversation {
   id: string;
@@ -15,11 +14,16 @@ export interface AiConversation {
 
 export const AI_HISTORY_UPDATED_EVENT = "sshstar:ai-history-updated";
 
-const MAX_CONVERSATIONS_PER_SERVER = 30;
+export const AI_HISTORY_APPLIED_EVENT = "sshstar:ai-history-applied";
+export const AI_HISTORY_EDITED_EVENT = "sshstar:ai-history-edited";
+export interface HistoryEdit {
+  deleted: string[];
+  deferred: boolean;
+}
 const MAX_TITLE_LENGTH = 38;
 let cachedConversations: AiConversation[] = [];
 
-const isConversation = (value: unknown): value is AiConversation => {
+export const isConversation = (value: unknown): value is AiConversation => {
   if (!value || typeof value !== "object") return false;
   const conversation = value as Partial<AiConversation>;
   return typeof conversation.id === "string"
@@ -39,17 +43,8 @@ const conversationTitle = (messages: AiMessage[]) => {
   return compact.length > MAX_TITLE_LENGTH ? `${compact.slice(0, MAX_TITLE_LENGTH)}...` : compact;
 };
 
-const trimConversations = (conversations: AiConversation[]) => {
-  const serverCounts = new Map<string, number>();
-  return [...conversations]
-    .sort((left, right) => right.updatedAt - left.updatedAt)
-    .filter((conversation) => {
-      const count = serverCounts.get(conversation.serverId) ?? 0;
-      if (count >= MAX_CONVERSATIONS_PER_SERVER) return false;
-      serverCounts.set(conversation.serverId, count + 1);
-      return true;
-    });
-};
+const sortConversations = (conversations: AiConversation[]) => [...conversations]
+  .sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id));
 
 export const readAiConversations = () => cachedConversations;
 
@@ -60,19 +55,45 @@ const notifyAiHistoryUpdated = (conversations: AiConversation[]) => {
 };
 
 export const initializeAiConversations = (conversations: AiConversation[]) => {
-  cachedConversations = trimConversations(conversations.filter(isConversation));
+  cachedConversations = sortConversations(conversations.filter(isConversation));
   notifyAiHistoryUpdated(cachedConversations);
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(AI_HISTORY_APPLIED_EVENT));
   return cachedConversations;
 };
 
 export const publishAiConversations = (conversations: AiConversation[]) => {
-  cachedConversations = trimConversations(conversations);
-  void saveAiConversations(cachedConversations).catch((error) => {
-    console.error("Failed to save AI conversations", error);
-  });
+  const previous = new Map(cachedConversations.map(item => [item.id, item]));
+  const current = new Set(conversations.map(item => item.id));
+  const deleted = [...previous.keys()].filter(id => !current.has(id));
+  const changed = conversations.filter(item => previous.get(item.id) !== item);
+  if (!changed.length && !deleted.length) return cachedConversations;
+  cachedConversations = sortConversations(conversations);
+  const deferred = !deleted.length && changed.every(item => isInProgress(item));
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent<HistoryEdit>(AI_HISTORY_EDITED_EVENT, { detail: { deleted, deferred } }));
+  }
   notifyAiHistoryUpdated(cachedConversations);
   return cachedConversations;
 };
+
+export function isInProgress(item: AiConversation) {
+  const last = item.messages[item.messages.length - 1];
+  return last?.role === "assistant" && (last.status === "started" || last.status === "running");
+}
+
+// Only called for SQLite startup data. There is no active run after a process restart.
+export function recoverInterruptedConversations(items: AiConversation[]) {
+  return items.map(item => {
+    if (!isConversation(item) || !isInProgress(item)) return item;
+    const messages = [...item.messages];
+    const last = messages[messages.length - 1];
+    messages[messages.length - 1] = {
+      ...last, status: "cancelled", approval: undefined, approvalState: undefined,
+      content: last.content || "上次运行已中断。", completedAt: item.updatedAt,
+    };
+    return { ...item, messages };
+  });
+}
 
 export const upsertAiConversation = (
   conversations: AiConversation[],
@@ -82,7 +103,7 @@ export const upsertAiConversation = (
   modelSelections: AiModelSettings[],
 ) => {
   const existing = conversations.find((conversation) => conversation.id === conversationId);
-  const now = Date.now();
+  const now = Math.max(Date.now(), (existing?.updatedAt ?? 0) + 1);
   const nextConversation: AiConversation = {
     id: conversationId,
     serverId: server.id,

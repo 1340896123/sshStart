@@ -86,6 +86,14 @@ In **Settings → 模型提供商**, the left tree groups models under their pro
 
 应用数据同步和导出的服务器列表只记录私钥引用，导入时会按当前用户的目录解析。换机时，在原设备打开 **设置 → 云端同步 → 密钥文件同步**，输入加密口令并点击 **同步密钥**。在新设备登录同一账号，使用相同口令同步密钥，即可恢复文件。也可以在两台设备间自行安全迁移对应的 `ssh-*.key` 文件。请保管好应用目录中的私钥副本。
 
+## AI 会话增量同步
+
+建议先升级同步服务，再升级所有桌面客户端。新版服务启动后会自动创建会话表。客户端首次同步时逐条加密迁移旧会话，完成后才从配置快照中移除会话正文。旧服务仍可使用完整快照同步。旧客户端无法读取已经拆分的会话。
+
+应用启动、恢复联网和手动同步时检查版本。编辑配置后约 2 秒、AI 回复结束后约 3 秒合并同步。流式输出和审批过程保留在本机。历史列表分批展示，每批 30 条。删除单条会话会同步到其他设备。网络失败后依次等待 5 秒、15 秒和 60 秒重试。
+
+完整接口、兼容方式及清除规则见 [同步协议](server/docs/sync-data-contract.md)。
+
 ## Cloud sync service contract
 
 Cloud sync is intentionally backend-agnostic. Configure the API root in Settings → Cloud Sync (or set `VITE_SSHSTAR_SYNC_API_URL` before building). The service must expose:

@@ -31,6 +31,7 @@ import {
 } from "lucide-react";
 import {
   AI_HISTORY_UPDATED_EVENT,
+  AI_HISTORY_APPLIED_EVENT,
   publishAiConversations,
   readAiConversations,
   upsertAiConversation,
@@ -193,7 +194,7 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
     // 新对话等发送第一条消息再保存，避免在历史里留下空对话。
     if (!activeConversationId) return;
     replaceHistory(conversationsRef.current.map((conversation) => conversation.id === activeConversationId
-      ? { ...conversation, modelSelections: next, updatedAt: Date.now() }
+      ? { ...conversation, modelSelections: next, updatedAt: Math.max(Date.now(), conversation.updatedAt + 1) }
       : conversation));
   };
 
@@ -263,6 +264,21 @@ export function AiPane({ session, server, defaultConfig, hidden = false, onUpdat
       window.removeEventListener(AI_HISTORY_UPDATED_EVENT, syncHistory);
     };
   }, []);
+
+  useEffect(() => {
+    const refreshActive = () => {
+      if (agent.running || !activeConversationIdRef.current) return;
+      const active = readAiConversations().find(item => item.id === activeConversationIdRef.current);
+      if (!active) {
+        activeConversationIdRef.current = undefined;
+        setActiveConversationId(undefined);
+      }
+      setMessages(active?.messages ?? []);
+      setModelSelections(active?.modelSelections ?? []);
+    };
+    window.addEventListener(AI_HISTORY_APPLIED_EVENT, refreshActive);
+    return () => window.removeEventListener(AI_HISTORY_APPLIED_EVENT, refreshActive);
+  }, [agent.running]);
 
   useEffect(() => {
     if (!historyOpen) return;

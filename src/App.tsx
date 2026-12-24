@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -32,16 +32,14 @@ import { TransferPanel } from "./components/TransferPanel";
 import { SystemDock } from "./components/SystemDock";
 import { WindowControls } from "./components/WindowControls";
 import { DEV_BOOTSTRAP } from "./devBootstrap";
-import { AI_HISTORY_UPDATED_EVENT, initializeAiConversations, readAiConversations } from "./aiHistory";
+import { AI_HISTORY_EDITED_EVENT, initializeAiConversations, readAiConversations, recoverInterruptedConversations, type HistoryEdit } from "./aiHistory";
+import { applySyncResult, synchronizeCloud } from "./cloudSyncEngine";
+import { CloudSyncScheduler } from "./cloudSyncScheduler";
 import {
   advanceSyncMetadata,
-  clearSyncPending,
   createSyncMetadata,
   markPendingSyncChange,
-  mergeAppStorageSnapshots,
   normalizeSyncMetadata,
-  snapshotsEqual,
-  stampUnversionedSnapshot,
 } from "./cloudSyncMerge";
 import { connectionIdentity, isTauri, uid } from "./lib";
 import { keyPathUpdater, type LoginKeyEvent } from "./serverKeyPaths";
@@ -63,14 +61,8 @@ import {
 } from "./serverImportExport";
 import {
   loadAppStorage,
-  saveAiConfig as saveAiConfigToStorage,
-  saveCollapsedGroups,
-  saveDeletedServerIds,
-  saveServerGroups,
-  saveServers,
-  saveSyncMetadata,
-  pullCloudSync,
-  pushCloudSync,
+  createStorageWriter,
+  desktopSyncTransport,
   type AppStorageSnapshot,
   type CloudSyncMetadata,
   type CloudSyncProgress,
@@ -136,7 +128,6 @@ const initialAiPaneWidth = () => {
 
 export default function App() {
   const hadStoredAiConfig = useRef(false);
-  const syncHydrated = useRef(!isTauri());
   const [storageReady, setStorageReady] = useState(!isTauri());
   const [storageError, setStorageError] = useState<string>();
   const [servers, setServers] = useState<ServerProfile[]>([]);
@@ -175,7 +166,8 @@ export default function App() {
   deletedServerIdsRef.current = deletedServerIds;
   const syncMetaRef = useRef(syncMeta);
   syncMetaRef.current = syncMeta;
-  const cloudSyncQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const [writeStorage] = useState(createStorageWriter);
+  const [showActivity, setShowActivity] = useState(false);
   const appBodyRef = useRef<HTMLDivElement>(null);
   const workspaceRef = useRef<HTMLElement>(null);
   const importFileRef = useRef<HTMLInputElement>(null);
@@ -183,27 +175,20 @@ export default function App() {
   const activeSession = sessions.find((session) => session.id === activeSessionId);
   const activeServer = activeSession?.server ?? servers.find((server) => server.id === activeSession?.serverId);
 
+  const storedAiConfig = useMemo(() => serializeAiConfigForStorage(aiConfig), [aiConfig]);
   const currentSnapshot: AppStorageSnapshot = {
     servers,
     deletedServerIds,
     savedGroups,
-    aiConfig: serializeAiConfigForStorage(aiConfig),
+    aiConfig: storedAiConfig,
     aiConversations: readAiConversations(),
     collapsedGroups,
     syncMeta,
   };
   const snapshotRef = useRef(currentSnapshot);
   snapshotRef.current = currentSnapshot;
-  const createCurrentSnapshot = useCallback(() => snapshotRef.current, []);
 
-  const markSyncChange = useCallback((change: Parameters<typeof advanceSyncMetadata>[1]) => {
-    const next = markPendingSyncChange(syncMetaRef.current, change);
-    syncMetaRef.current = next;
-    snapshotRef.current = { ...snapshotRef.current, syncMeta: next };
-    setSyncMeta(next);
-  }, []);
-
-  const replaceStorageSnapshot = useCallback((snapshot: AppStorageSnapshot) => {
+  const replaceStorageSnapshot = useCallback((snapshot: AppStorageSnapshot, keys?: Map<string, string | null>) => {
     const deletedServers = new Set(snapshot.deletedServerIds ?? []);
     setServers((current) => keepCurrentWhenEqual(
       current,
@@ -212,107 +197,58 @@ export default function App() {
     deletedServerIdsRef.current = snapshot.deletedServerIds ?? [];
     setDeletedServerIds((current) => keepCurrentWhenEqual(current, snapshot.deletedServerIds ?? []));
     setSavedGroups((current) => keepCurrentWhenEqual(current, snapshot.savedGroups));
-    setAiConfig((current) => snapshot.aiConfig
-      ? keepCurrentWhenEqual(current, normalizeAiConfig(snapshot.aiConfig, current))
-      : current);
+    const configUnchanged = snapshot.aiConfig === snapshotRef.current.aiConfig;
+    setAiConfig((current) => {
+      if (!snapshot.aiConfig || configUnchanged) return current;
+      const next = normalizeAiConfig({ ...snapshot.aiConfig, cloudSync: current.cloudSync }, current);
+      return keepCurrentWhenEqual(current, keys ? applyAiProviderKeys(next, keys) : next);
+    });
     setCollapsedGroups((current) => keepCurrentWhenEqual(current, snapshot.collapsedGroups));
     const nextSyncMeta = normalizeSyncMetadata(snapshot.syncMeta, syncMetaRef.current.deviceId);
     syncMetaRef.current = nextSyncMeta;
     setSyncMeta((current) => keepCurrentWhenEqual(current, nextSyncMeta));
-    if (JSON.stringify(readAiConversations()) !== JSON.stringify(snapshot.aiConversations)) {
-      initializeAiConversations(snapshot.aiConversations);
+    if (readAiConversations() !== snapshot.aiConversations) {
+      snapshot.aiConversations = initializeAiConversations(snapshot.aiConversations);
+      setAiHistoryVersion(version => version + 1);
     }
+    snapshotRef.current = snapshot;
   }, []);
 
-  const mergeStorageSnapshot = useCallback(async (snapshot: AppStorageSnapshot) => {
-    const merged = stampUnversionedSnapshot(mergeAppStorageSnapshots(snapshotRef.current, snapshot));
-    replaceStorageSnapshot(merged);
-    if (isTauri()) {
-      const keys = await loadAiProviderKeys(normalizeAiConfig(merged.aiConfig ?? {}));
-      setAiConfig((current) => keepCurrentWhenEqual(current, applyAiProviderKeys(current, keys)));
+  const [scheduler] = useState(() => new CloudSyncScheduler(async (endpoint, operationId, isCurrent) => {
+    const start = snapshotRef.current;
+    await writeStorage(start);
+    const synced = await synchronizeCloud(start, desktopSyncTransport(endpoint, operationId), isCurrent);
+    const keys = synced.aiConfig && synced.aiConfig !== start.aiConfig
+      ? await loadAiProviderKeys(normalizeAiConfig(synced.aiConfig))
+      : undefined;
+    if (!isCurrent()) return;
+    const current = snapshotRef.current;
+    const result = applySyncResult(start, current, synced);
+    if (result.aiConfig !== current.aiConfig && result.aiConfig && current.aiConfig) {
+      result.aiConfig = { ...result.aiConfig, cloudSync: current.aiConfig.cloudSync };
     }
-    return merged;
-  }, [replaceStorageSnapshot]);
+    const settingsChanged = start.syncMeta?.aiConfigRevision?.clock !== current.syncMeta?.aiConfigRevision?.clock;
+    replaceStorageSnapshot(result, settingsChanged ? undefined : keys);
+    await writeStorage(result);
+  }, setCloudSyncActivity));
 
-  const startCloudSyncPush = useCallback(async (
-    endpoint: string,
-    snapshot: AppStorageSnapshot,
-    expectedUpdatedAt?: number,
-  ) => {
-    const operationId = uid("cloud-push");
-    setCloudSyncActivity({ operationId, operation: "push", status: "running", phase: "queued", progress: 4, message: "等待上传应用数据" });
-    try {
-      const pushed = await pushCloudSync(endpoint, snapshot, operationId, expectedUpdatedAt);
-      if (!pushed) {
-        setCloudSyncActivity((current) => current?.operationId === operationId
-          ? { ...current, phase: "conflict", progress: 82, message: "检测到其他设备的新版本，正在重新合并" }
-          : current);
-        return false;
-      }
-      setCloudSyncActivity((current) => current?.operationId === operationId
-        ? { ...current, status: "success", phase: "completed", progress: 100, message: "应用数据已同步" }
-        : current);
-      return true;
-    } catch (error) {
-      setCloudSyncActivity({ operationId, operation: "push", status: "error", phase: "failed", progress: 0, message: error instanceof Error ? error.message : String(error) });
-      throw error;
-    }
-  }, []);
+  const markSyncChange = useCallback((change: Parameters<typeof advanceSyncMetadata>[1]) => {
+    const next = markPendingSyncChange(syncMetaRef.current, change);
+    syncMetaRef.current = next;
+    snapshotRef.current = { ...snapshotRef.current, syncMeta: next };
+    setSyncMeta(next);
+    scheduler.edited("config");
+  }, [scheduler]);
 
-  const startCloudSyncPull = useCallback(async (endpoint: string, localSnapshot: AppStorageSnapshot) => {
-    const operationId = uid("cloud-pull");
-    setCloudSyncActivity({ operationId, operation: "pull", status: "running", phase: "queued", progress: 4, message: "等待下载应用数据" });
-    try {
-      const result = await pullCloudSync(endpoint, operationId, localSnapshot);
-      setCloudSyncActivity((current) => current?.operationId === operationId
-        ? { ...current, status: "success", phase: "completed", progress: 100, message: result.snapshot ? "应用数据已同步" : "云端暂无应用快照，保留当前设备数据" }
-        : current);
-      return result;
-    } catch (error) {
-      setCloudSyncActivity({ operationId, operation: "pull", status: "error", phase: "failed", progress: 0, message: error instanceof Error ? error.message : String(error) });
-      throw error;
-    }
-  }, []);
+  const syncNow = useCallback((endpointOverride?: string) =>
+    scheduler.sync(endpointOverride?.trim() || aiConfig.cloudSync.endpoint.trim()), [scheduler, aiConfig.cloudSync.endpoint]);
 
-  const synchronizeCloudSnapshot = useCallback(async (endpoint: string, localSnapshot: AppStorageSnapshot) => {
-    let candidate = localSnapshot;
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const remote = await startCloudSyncPull(endpoint, candidate);
-      const mergedSnapshot = stampUnversionedSnapshot(mergeAppStorageSnapshots(candidate, remote.snapshot));
-      if (remote.snapshot && snapshotsEqual(mergedSnapshot, remote.snapshot)) {
-        // Nothing changed locally; the cloud snapshot is already the baseline.
-        return { ...mergedSnapshot, syncMeta: clearSyncPending(mergedSnapshot.syncMeta) };
-      }
-      if (await startCloudSyncPush(endpoint, mergedSnapshot, remote.updatedAt)) {
-        // Local edits have been confirmed on the cloud; drop the pending markers
-        // so the confirmed snapshot becomes the new local baseline.
-        return { ...mergedSnapshot, syncMeta: clearSyncPending(mergedSnapshot.syncMeta) };
-      }
-      candidate = mergedSnapshot;
-    }
-    throw new Error("云端数据持续被其他设备更新，请稍后重试");
-  }, [startCloudSyncPull, startCloudSyncPush]);
-
-  const enqueueCloudSync = useCallback((endpoint: string, snapshot: AppStorageSnapshot) => {
-    const task = cloudSyncQueue.current
-      .catch(() => undefined)
-      .then(() => synchronizeCloudSnapshot(endpoint, snapshot));
-    cloudSyncQueue.current = task;
-    return task;
-  }, [synchronizeCloudSnapshot]);
-
-  const syncNow = useCallback(async (endpointOverride?: string) => {
-    const endpoint = endpointOverride?.trim() || aiConfig.cloudSync.endpoint.trim();
-    if (!endpoint) return Promise.reject(new Error("请先配置云端同步服务地址"));
-    const mergedSnapshot = await enqueueCloudSync(endpoint, createCurrentSnapshot());
-    await mergeStorageSnapshot(mergedSnapshot);
-  }, [aiConfig.cloudSync.endpoint, createCurrentSnapshot, enqueueCloudSync, mergeStorageSnapshot]);
-
-  const cloudSyncActivityLabel = cloudSyncActivity?.operation === "pull"
-    ? "下载同步"
-    : cloudSyncActivity?.operation === "keys-sync"
-      ? "同步密钥"
-      : "上传同步";
+  useEffect(() => {
+    setShowActivity(false);
+    if (cloudSyncActivity?.status !== "running") return;
+    const timer = window.setTimeout(() => setShowActivity(true), 1000);
+    return () => window.clearTimeout(timer);
+  }, [cloudSyncActivity?.operationId, cloudSyncActivity?.status]);
 
   useEffect(() => {
     const workspace = workspaceRef.current;
@@ -327,7 +263,7 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     if (isTauri()) {
       void listen<CloudSyncProgress>("cloud-sync-progress", ({ payload }) => {
-        if (!disposed) setCloudSyncActivity(payload);
+        if (!disposed && payload.operation === "keys-sync") setCloudSyncActivity(payload);
       }).then((dispose) => {
         if (disposed) dispose();
         else unlisten = dispose;
@@ -348,23 +284,8 @@ export default function App() {
         setAiConfig(localConfig);
         setCollapsedGroups(state.collapsedGroups);
         hadStoredAiConfig.current = state.aiConfig !== null;
-        initializeAiConversations(state.aiConversations);
-        const finish = (nextState: AppStorageSnapshot) => {
-          if (disposed) return;
-          replaceStorageSnapshot(nextState);
-          syncHydrated.current = true;
-          setStorageReady(true);
-        };
-        if (!localConfig.cloudSync.enabled || !localConfig.cloudSync.endpoint.trim()) {
-          finish(state);
-          return;
-        }
-        void enqueueCloudSync(localConfig.cloudSync.endpoint, state)
-          .then(finish)
-          .catch((error) => {
-            console.warn("Failed to pull cloud sync state", error);
-            finish(state);
-          });
+        initializeAiConversations(recoverInterruptedConversations(state.aiConversations));
+        setStorageReady(true);
       })
       .catch((error) => {
         if (disposed) return;
@@ -375,61 +296,44 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [enqueueCloudSync, replaceStorageSnapshot]);
-
-  useEffect(() => {
-    if (!storageReady || !syncHydrated.current || !isTauri()) return;
-    if (!aiConfig.cloudSync.enabled || !aiConfig.cloudSync.endpoint.trim()) return;
-    const snapshot = createCurrentSnapshot();
-    const timer = window.setTimeout(() => {
-      void enqueueCloudSync(aiConfig.cloudSync.endpoint, snapshot)
-        .then(mergeStorageSnapshot)
-        .catch((error) => {
-          console.warn("Failed to synchronize cloud state", error);
-        });
-    }, 700);
-    return () => window.clearTimeout(timer);
-  }, [aiConfig, aiHistoryVersion, collapsedGroups, createCurrentSnapshot, deletedServerIds, enqueueCloudSync, mergeStorageSnapshot, savedGroups, servers, storageReady, syncMeta]);
-
-  useEffect(() => {
-    if (!storageReady) return;
-    void saveServers(servers).catch((error) => console.error("Failed to save servers", error));
-  }, [servers, storageReady]);
-
-  useEffect(() => {
-    if (!storageReady) return;
-    void saveDeletedServerIds(deletedServerIds)
-      .catch((error) => console.error("Failed to save deleted server ids", error));
-  }, [deletedServerIds, storageReady]);
-
-  useEffect(() => {
-    if (!storageReady) return;
-    void saveServerGroups(savedGroups).catch((error) => console.error("Failed to save server groups", error));
-  }, [savedGroups, storageReady]);
-
-  useEffect(() => {
-    if (!storageReady) return;
-    void saveAiConfigToStorage(serializeAiConfigForStorage(aiConfig))
-      .catch((error) => console.error("Failed to save AI configuration", error));
-  }, [aiConfig, storageReady]);
-
-  useEffect(() => {
-    if (!storageReady) return;
-    void saveCollapsedGroups(collapsedGroups)
-      .catch((error) => console.error("Failed to save collapsed groups", error));
-  }, [collapsedGroups, storageReady]);
-
-  useEffect(() => {
-    if (!storageReady) return;
-    void saveSyncMetadata(syncMeta)
-      .catch((error) => console.error("Failed to save cloud sync metadata", error));
-  }, [storageReady, syncMeta]);
-
-  useEffect(() => {
-    const handleHistoryUpdated = () => setAiHistoryVersion((current) => current + 1);
-    window.addEventListener(AI_HISTORY_UPDATED_EVENT, handleHistoryUpdated);
-    return () => window.removeEventListener(AI_HISTORY_UPDATED_EVENT, handleHistoryUpdated);
   }, []);
+
+  useEffect(() => {
+    if (!storageReady || !isTauri()) return;
+    const endpoint = aiConfig.cloudSync.enabled ? aiConfig.cloudSync.endpoint.trim() : "";
+    scheduler.configure(endpoint);
+    const online = () => scheduler.online();
+    window.addEventListener("online", online);
+    return () => {
+      window.removeEventListener("online", online);
+      scheduler.configure("");
+    };
+  }, [scheduler, storageReady, aiConfig.cloudSync.enabled, aiConfig.cloudSync.endpoint]);
+
+  useEffect(() => {
+    if (!storageReady || !isTauri()) return;
+    void writeStorage(snapshotRef.current).catch(error => {
+      console.error("Failed to save local changes", error);
+      setCloudSyncActivity({ operation: "push", operationId: "storage", status: "error", phase: "storage",
+        progress: 0, message: `保存本地数据失败，${String(error)}` });
+    });
+  }, [storageReady, servers, deletedServerIds, savedGroups, collapsedGroups, storedAiConfig, syncMeta, aiHistoryVersion, writeStorage]);
+
+  useEffect(() => {
+    const onEdit = (event: Event) => {
+      const { deleted, deferred } = (event as CustomEvent<HistoryEdit>).detail;
+      if (deleted.length) {
+        const current = syncMetaRef.current;
+        syncMetaRef.current = { ...current, deletedConversationIds: [...new Set([...(current.deletedConversationIds ?? []), ...deleted])] };
+        setSyncMeta(syncMetaRef.current);
+      }
+      snapshotRef.current = { ...snapshotRef.current, aiConversations: readAiConversations(), syncMeta: syncMetaRef.current };
+      setAiHistoryVersion(version => version + 1);
+      if (!deferred) scheduler.edited("conversation");
+    };
+    window.addEventListener(AI_HISTORY_EDITED_EVENT, onEdit);
+    return () => window.removeEventListener(AI_HISTORY_EDITED_EVENT, onEdit);
+  }, [scheduler]);
 
   useEffect(() => {
     if (!isTauri() || !storageReady) return;
@@ -1253,11 +1157,11 @@ export default function App() {
           </span>
           {!isTauri() && <span className="titlebar-preview">界面预览</span>}
           {keySaveWarning && <span className="titlebar-sync-status error" role="status" title={keySaveWarning}>私钥保存失败，仍使用原路径</span>}
-          {cloudSyncActivity && (
+          {cloudSyncActivity && (cloudSyncActivity.status !== "running" || showActivity) && (
             <span className={`titlebar-sync-status ${cloudSyncActivity.status}`} title={cloudSyncActivity.message}>
               <Cloud size={12} />
-              <span>{cloudSyncActivity.status === "running" ? cloudSyncActivityLabel : cloudSyncActivity.status === "success" ? "已同步" : "同步失败"}</span>
-              {cloudSyncActivity.status === "running" && <em>{cloudSyncActivity.progress}%</em>}
+              <span>{cloudSyncActivity.status === "running" ? "同步中" : cloudSyncActivity.status === "pending" ? "待同步" : cloudSyncActivity.status === "success" ? "已同步" : "同步失败"}</span>
+              {cloudSyncActivity.status === "running" && cloudSyncActivity.operation === "keys-sync" && <em>{cloudSyncActivity.progress}%</em>}
             </span>
           )}
         </div>

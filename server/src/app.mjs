@@ -194,8 +194,9 @@ function sendJson(response, status, body, extraHeaders = {}) {
   response.end(JSON.stringify(body));
 }
 
-function sendEmpty(response, status) {
+function sendEmpty(response, status, headers = {}) {
   response.writeHead(status, {
+    ...headers,
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
   });
@@ -269,6 +270,20 @@ function openDatabase(databasePath) {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     ) STRICT;
 
+    CREATE TABLE IF NOT EXISTS sync_generations (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      generation TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS sync_conversations (
+      revision INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      conversation_id TEXT NOT NULL,
+      ciphertext TEXT,
+      UNIQUE(user_id, conversation_id)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS conversation_changes ON sync_conversations(user_id, revision);
+
     CREATE TABLE IF NOT EXISTS key_snapshots (
       user_id INTEGER PRIMARY KEY,
       ciphertext TEXT NOT NULL,
@@ -331,6 +346,40 @@ export function createSyncServer({
       updated_at = excluded.updated_at,
       stored_at = excluded.stored_at
   `);
+  const findVersion = database.prepare("SELECT updated_at FROM sync_snapshots WHERE user_id = ?");
+  const newGeneration = database.prepare("INSERT OR IGNORE INTO sync_generations VALUES (?, ?)");
+  const findGeneration = database.prepare("SELECT generation FROM sync_generations WHERE user_id = ?");
+  const deleteGeneration = database.prepare("DELETE FROM sync_generations WHERE user_id = ?");
+  const deleteConversations = database.prepare("DELETE FROM sync_conversations WHERE user_id = ?");
+  const latestConversation = database.prepare("SELECT MAX(revision) AS revision FROM sync_conversations WHERE user_id = ?");
+  const changedConversations = database.prepare(`
+    SELECT conversation_id AS id, revision, ciphertext IS NULL AS deleted
+    FROM sync_conversations WHERE user_id = ? AND revision > ? ORDER BY revision LIMIT 256
+  `);
+  const findConversation = database.prepare("SELECT revision, ciphertext FROM sync_conversations WHERE user_id = ? AND conversation_id = ?");
+  const conversationVersion = database.prepare("SELECT revision AS updated_at, ciphertext IS NULL AS deleted FROM sync_conversations WHERE user_id = ? AND conversation_id = ?");
+  // REPLACE allocates a fresh revision even when the same ID is edited or deleted.
+  const writeConversation = database.prepare("INSERT OR REPLACE INTO sync_conversations (user_id, conversation_id, ciphertext) VALUES (?, ?, ?)");
+  const resetConversations = (userId) => {
+    deleteConversations.run(userId);
+    deleteGeneration.run(userId);
+  };
+  const transaction = (write) => {
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      const result = write();
+      database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      database.exec("ROLLBACK");
+      throw error;
+    }
+  };
+  const requireGeneration = (userId, generation) => {
+    if (!generation || generation !== findGeneration.get(userId)?.generation) {
+      throw new HttpError(409, "云端会话存储已重置，请重新同步");
+    }
+  };
   const findKeySnapshot = database.prepare("SELECT ciphertext, updated_at FROM key_snapshots WHERE user_id = ?");
   const deleteKeySnapshot = database.prepare("DELETE FROM key_snapshots WHERE user_id = ?");
   const saveKeySnapshot = database.prepare(`
@@ -438,6 +487,60 @@ export function createSyncServer({
       await handleAuth(request, response, path);
       return;
     }
+    if (path === "/sync/version" && request.method === "GET") {
+      const { id } = authenticate(request);
+      if (!findGeneration.get(id)) newGeneration.run(id, randomBytes(16).toString("hex"));
+      sendJson(response, 200, {
+        protocol: 2,
+        generation: findGeneration.get(id).generation,
+        dataVersion: findVersion.get(id)?.updated_at ?? null,
+        conversationVersion: latestConversation.get(id).revision ?? 0,
+      });
+      return;
+    }
+    if (path === "/sync/conversations/changes" && request.method === "GET") {
+      const { id } = authenticate(request);
+      requireGeneration(id, request.headers["x-sshstar-generation"]);
+      const after = Number(url.searchParams.get("after") ?? 0);
+      if (!Number.isSafeInteger(after) || after < 0) throw new HttpError(400, "无效的会话版本");
+      const changes = changedConversations.all(id, after).map(row => ({ ...row, deleted: Boolean(row.deleted) }));
+      sendJson(response, 200, { changes });
+      return;
+    }
+    if (path.startsWith("/sync/conversations/")) {
+      const userId = authenticate(request).id;
+      const id = path.slice("/sync/conversations/".length);
+      if (!/^[a-zA-Z0-9_-]{1,160}$/.test(id) || id === "changes") throw new HttpError(400, "无效的会话 ID");
+      const generation = request.headers["x-sshstar-generation"];
+      if (request.method === "GET") {
+        requireGeneration(userId, generation);
+        const row = findConversation.get(userId, id);
+        if (!row) throw new HttpError(404, "会话不存在");
+        sendJson(response, 200, { id, revision: row.revision, ciphertext: row.ciphertext });
+        return;
+      }
+      if (request.method !== "PUT" && request.method !== "DELETE") throw new HttpError(405, "请求方法不受支持");
+      const body = await readJson(request, maxBodyBytes);
+      const expected = validateExpectedUpdatedAt(body);
+      if (!expected.supplied) throw new HttpError(400, "缺少会话版本");
+      const ciphertext = request.method === "DELETE" ? null : body.ciphertext;
+      if (request.method === "PUT") {
+        if (typeof ciphertext !== "string" || !ciphertext.trim()) throw new HttpError(400, "会话密文不能为空");
+        if (Buffer.byteLength(ciphertext) > maxCiphertextBytes) throw new HttpError(413, "会话密文过大");
+      }
+      const revision = transaction(() => {
+        requireGeneration(userId, generation);
+        const current = conversationVersion.get(userId, id);
+        assertSnapshotVersion(expected, current);
+        if (current?.deleted) {
+          if (ciphertext !== null) throw new HttpError(409, "该会话已删除");
+          return current.updated_at;
+        }
+        return writeConversation.run(userId, id, ciphertext).lastInsertRowid;
+      });
+      sendJson(response, 200, { revision });
+      return;
+    }
     if (path === "/sync/data" && request.method === "GET") {
       const user = authenticate(request);
       const snapshot = findSnapshot.get(user.id);
@@ -457,16 +560,24 @@ export function createSyncServer({
       if (!Number.isSafeInteger(body.updatedAt) || body.updatedAt < 0) {
         throw new HttpError(400, "updatedAt 必须是非负整数时间戳");
       }
-      const currentSnapshot = findSnapshot.get(user.id);
-      assertSnapshotVersion(validateExpectedUpdatedAt(body), currentSnapshot);
-      const updatedAt = nextSnapshotVersion(body.updatedAt, currentSnapshot);
-      saveSnapshot.run(user.id, body.ciphertext, updatedAt, Math.floor(now() / 1000));
-      sendEmpty(response, 204);
+      const updatedAt = transaction(() => {
+        const current = findVersion.get(user.id);
+        assertSnapshotVersion(validateExpectedUpdatedAt(body), current);
+        const version = nextSnapshotVersion(body.updatedAt, current);
+        if (!Number.isSafeInteger(version)) throw new HttpError(400, "版本号超出范围");
+        saveSnapshot.run(user.id, body.ciphertext, version, Math.floor(now() / 1000));
+        if (body.clearConversations === true) resetConversations(user.id);
+        return version;
+      });
+      sendEmpty(response, 204, { "x-sshstar-current-version": String(updatedAt) });
       return;
     }
     if (path === "/sync/data" && request.method === "DELETE") {
       const user = authenticate(request);
-      deleteSnapshot.run(user.id);
+      transaction(() => {
+        deleteSnapshot.run(user.id);
+        resetConversations(user.id);
+      });
       sendEmpty(response, 204);
       return;
     }
@@ -504,8 +615,11 @@ export function createSyncServer({
     }
     if (path === "/sync" && request.method === "DELETE") {
       const user = authenticate(request);
-      deleteSnapshot.run(user.id);
-      deleteKeySnapshot.run(user.id);
+      transaction(() => {
+        deleteSnapshot.run(user.id);
+        resetConversations(user.id);
+        deleteKeySnapshot.run(user.id);
+      });
       sendEmpty(response, 204);
       return;
     }

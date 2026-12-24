@@ -17,6 +17,8 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+pub(crate) mod conversations;
+
 const TOKEN_ACCOUNT: &str = "sync:token";
 const EMAIL_ACCOUNT: &str = "sync:email";
 const MAX_KEY_FILES: usize = 128;
@@ -1497,6 +1499,10 @@ fn snapshot_has_server_state(snapshot: &Value, server_id: &str) -> bool {
 }
 
 fn remote_server_state_wins(remote: &Value, local: &Value, server_id: &str) -> bool {
+    if local.pointer("/syncMeta/pending/serverIds").and_then(Value::as_array)
+        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(server_id))) {
+        return false;
+    }
     if !snapshot_has_server_state(remote, server_id) {
         return false;
     }
@@ -1567,6 +1573,9 @@ fn store_snapshot_secrets(snapshot: &Value, local_snapshot: &Value) -> Result<()
                 set_or_delete(format!("server:{id}:{suffix}"), None)?;
             }
         }
+    }
+    if local_snapshot.pointer("/syncMeta/pending/aiConfig").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
     }
     let remote_ai_wins = snapshot
         .get("aiConfig")
@@ -1650,6 +1659,9 @@ fn clear_snapshot_category(snapshot: &mut Value, scope: &str) -> Result<(), Stri
         }
         "conversations" => {
             object.insert("aiConversations".to_string(), Value::Array(Vec::new()));
+            if let Some(meta) = object.get_mut("syncMeta").and_then(Value::as_object_mut) {
+                meta.remove("deletedConversationIds");
+            }
         }
         _ => return Err("不支持的云端数据清除范围".to_string()),
     }
@@ -1699,6 +1711,7 @@ fn rewrite_cloud_snapshot_without(
                 "ciphertext": encrypted,
                 "updatedAt": updated_at,
                 "expectedUpdatedAt": expected_updated_at,
+                "clearConversations": scope == "conversations",
             }))
     })?;
     if !response.status().is_success() {
@@ -1757,7 +1770,8 @@ fn push_sync(
     endpoint: String,
     snapshot: Value,
     expected_updated_at: Option<u64>,
-) -> Result<bool, String> {
+    session_id: String,
+) -> Result<Option<u64>, String> {
     emit_progress(
         &app,
         &operation_id,
@@ -1767,7 +1781,7 @@ fn push_sync(
         12,
         "正在整理应用数据",
     );
-    let mut session = require_session(&endpoint)?;
+    let mut session = conversations::checked_session(&endpoint, &session_id)?;
     let client = request_client()?;
     let snapshot =
         make_snapshot_key_paths_portable(hydrate_snapshot(snapshot), &sshstar_directory()?)?;
@@ -1816,8 +1830,12 @@ fn push_sync(
             82,
             "检测到其他设备的新版本，正在重新合并",
         );
-        Ok(false)
+        Ok(None)
     } else if response.status().is_success() {
+        conversations::checked_session(&endpoint, &session.id)?;
+        let updated_at = response.headers().get("x-sshstar-current-version")
+            .and_then(|header| header.to_str().ok()?.parse::<u64>().ok())
+            .unwrap_or(updated_at);
         update_data_sync_state(
             &session,
             SyncRecord {
@@ -1836,7 +1854,7 @@ fn push_sync(
             100,
             "应用数据已同步",
         );
-        Ok(true)
+        Ok(Some(updated_at))
     } else {
         Err(sync_response_error(response, &session))
     }
@@ -1847,6 +1865,7 @@ fn pull_sync(
     operation_id: String,
     endpoint: String,
     local_snapshot: Value,
+    session_id: String,
 ) -> Result<SyncPullResult, String> {
     emit_progress(
         &app,
@@ -1857,7 +1876,7 @@ fn pull_sync(
         12,
         "正在连接同步服务",
     );
-    let mut session = require_session(&endpoint)?;
+    let mut session = conversations::checked_session(&endpoint, &session_id)?;
     let client = request_client()?;
     emit_progress(
         &app,
@@ -1921,6 +1940,7 @@ fn pull_sync(
         86,
         "正在应用已同步内容",
     );
+    conversations::checked_session(&endpoint, &session.id)?;
     store_snapshot_secrets(&snapshot, &local_snapshot)?;
     update_data_sync_state(
         &session,
@@ -1953,7 +1973,8 @@ pub async fn sync_push(
     snapshot: Value,
     operation_id: String,
     expected_updated_at: Option<u64>,
-) -> Result<bool, String> {
+    session_id: String,
+) -> Result<Option<u64>, String> {
     let endpoint = normalize_endpoint(&endpoint)?;
     let operation_id_for_task = operation_id.clone();
     let app_for_task = app.clone();
@@ -1964,6 +1985,7 @@ pub async fn sync_push(
             endpoint,
             snapshot,
             expected_updated_at,
+            session_id,
         )
     })
     .await
@@ -1980,6 +2002,7 @@ pub async fn sync_pull(
     endpoint: String,
     operation_id: String,
     local_snapshot: Value,
+    session_id: String,
 ) -> Result<SyncPullResult, String> {
     let endpoint = normalize_endpoint(&endpoint)?;
     let operation_id_for_task = operation_id.clone();
@@ -1990,6 +2013,7 @@ pub async fn sync_pull(
             operation_id_for_task,
             endpoint,
             local_snapshot,
+            session_id,
         )
     })
     .await

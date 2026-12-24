@@ -305,7 +305,7 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
   const lastDataSync = syncStatus?.lastDataSync;
   const lastKeySync = syncStatus?.lastKeySync;
   const syncOperationRunning = cloudSyncActivity?.status === "running";
-  const syncActivityTitle = cloudSyncActivity?.status === "running"
+  const syncActivityTitle = cloudSyncActivity?.status === "running" || cloudSyncActivity?.status === "pending"
     ? cloudSyncActivity.message
     : cloudSyncActivity?.status === "error"
       ? "最近一次同步失败"
@@ -314,11 +314,13 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
         : cloudSyncActivity?.status === "success"
           ? cloudSyncActivity.message
           : "等待首次同步";
-  const syncActivityOperation = cloudSyncActivity?.operation === "pull"
-    ? "应用数据下载"
-    : cloudSyncActivity?.operation === "keys-sync"
-      ? "同步密钥"
-      : "应用数据上传";
+  const keyProgress = cloudSyncActivity?.operation === "keys-sync" && syncOperationRunning;
+  const syncDetail = keyProgress ? `同步密钥 · ${cloudSyncActivity.progress}%`
+    : syncOperationRunning ? "按版本检查配置和会话"
+    : cloudSyncActivity?.status === "pending" ? "合并近期的修改后自动同步"
+    : cloudSyncActivity?.status === "error" ? cloudSyncActivity.message
+    : lastDataSync ? `加密配置快照 ${lastDataSync.content.encryptedBytes.toLocaleString()} bytes`
+    : "保存设置并开启自动同步后生效";
 
   const triggerSyncNow = async () => {
     setError("");
@@ -642,7 +644,7 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
             {visibleActiveSection === "cloud-sync" && (
               <>
                 <section className="settings-panel">
-                  <header><strong>云端同步</strong><small>服务器列表和全部设置会在本地加密后再上传，云端永远只保存密文</small></header>
+                  <header><strong>云端同步</strong><small>服务器配置与 AI 会话在本地加密，云端按版本保存密文。</small></header>
                   <label className="settings-config-row">
                     <span className="settings-row-copy"><strong>同步服务地址</strong><small>填写团队或自建同步服务的 API 根地址；更换服务器后需重新登录</small></span>
                     <span className="settings-sync-endpoint-control">
@@ -652,7 +654,7 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
                   </label>
                   <label className="mutating-tools-toggle">
                     <span className="tool-permission-icon"><Cloud size={14} /></span>
-                    <span className="tool-permission-copy"><strong>开启自动同步</strong><small>保存服务器或设置后自动上传；启动时自动下载最新密文</small></span>
+                    <span className="tool-permission-copy"><strong>开启自动同步</strong><small>启动和恢复联网时检查版本，AI 回复完成后合并同步。支持增量同步的服务仅传输变更会话。</small></span>
                     <input type="checkbox" checked={value.cloudSync.enabled} onChange={(event) => setValue({ ...value, cloudSync: { ...value.cloudSync, enabled: event.target.checked } })} />
                     <span className="switch" aria-hidden="true" />
                   </label>
@@ -661,7 +663,7 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
                   <header className="settings-panel-header-with-action">
                     <div><strong>同步概览</strong><small>这里显示最近一次成功同步的范围，不会显示密码、API 密钥或私钥内容</small></div>
                     <span className="sync-overview-actions">
-                      <button className="secondary-button" type="button" disabled={!syncStatus?.authenticated || syncOperationRunning || busy || isDirty} onClick={() => void triggerSyncNow()} title={isDirty ? "请先保存当前设置" : "立即上传当前应用数据"}>
+                      <button className="secondary-button" type="button" disabled={!syncStatus?.authenticated || syncOperationRunning || busy || isDirty} onClick={() => void triggerSyncNow()} title={isDirty ? "请先保存当前设置" : "立即检查并同步更改"}>
                         {syncOperationRunning && cloudSyncActivity?.operation === "push" ? <RefreshCw className="spinning" size={14} /> : <Cloud size={14} />}
                         立即同步
                       </button>
@@ -675,10 +677,10 @@ export function SettingsDialog({ config, servers, localSyncSummary, cloudSyncAct
                     <span className="sync-overview-status-icon">
                       {cloudSyncActivity?.status === "error" ? <CircleAlert size={15} /> : cloudSyncActivity?.status === "running" ? <RefreshCw className="spinning" size={15} /> : lastDataSync || cloudSyncActivity?.status === "success" ? <Check size={15} /> : <Cloud size={15} />}
                     </span>
-                    <span className="sync-overview-status-copy"><strong>{syncActivityTitle}</strong><small>{cloudSyncActivity?.status === "running" ? `${syncActivityOperation} · ${cloudSyncActivity.progress}%` : cloudSyncActivity?.status === "error" ? cloudSyncActivity.message : lastDataSync ? `云端快照 ${lastDataSync.content.encryptedBytes.toLocaleString()} bytes` : "开启自动同步并保存设置后会自动上传"}</small></span>
-                    {cloudSyncActivity?.status === "running" && <span className="sync-overview-percent">{cloudSyncActivity.progress}%</span>}
+                    <span className="sync-overview-status-copy"><strong>{syncActivityTitle}</strong><small>{syncDetail}</small></span>
+                    {keyProgress && <span className="sync-overview-percent">{cloudSyncActivity.progress}%</span>}
                   </div>
-                  {cloudSyncActivity?.status === "running" && (
+                  {keyProgress && (
                     <div className="sync-progress-block" aria-label={`同步进度 ${cloudSyncActivity.progress}%`}>
                       <div className="sync-progress-track"><span style={{ width: `${cloudSyncActivity.progress}%` }} /></div>
                       <small>{cloudSyncActivity.phase}</small>

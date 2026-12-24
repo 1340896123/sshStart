@@ -23,6 +23,7 @@ const conversationPreview = (conversation: AiConversation) => {
 };
 
 export function AiHistoryPopover({ conversations, activeConversationId, onSelect, onDelete }: Props) {
+  const [visibleCount, setVisibleCount] = useState(30);
   const [pendingDeleteId, setPendingDeleteId] = useState<string>();
   const popoverRef = useRef<HTMLElement>(null);
   const deleteTriggerRef = useRef<HTMLButtonElement>();
@@ -54,7 +55,7 @@ export function AiHistoryPopover({ conversations, activeConversationId, onSelect
         </div>
       ) : (
         <div className="ai-history-list">
-          {conversations.map((conversation) => {
+          {conversations.slice(0, visibleCount).map((conversation) => {
             const active = conversation.id === activeConversationId;
             return (
               <div className={`ai-history-item ${active ? "active" : ""}`} key={conversation.id}>
@@ -109,6 +110,11 @@ export function AiHistoryPopover({ conversations, activeConversationId, onSelect
               </div>
             );
           })}
+          {visibleCount < conversations.length && (
+            <button type="button" className="secondary-button" onClick={() => setVisibleCount(count => count + 30)}>
+              显示更早的会话（剩余 {conversations.length - visibleCount} 条）
+            </button>
+          )}
         </div>
       )}
     </section>
