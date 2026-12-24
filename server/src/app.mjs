@@ -8,6 +8,8 @@ const TOKEN_ISSUER = "sshstar-ssh-sync";
 const DEFAULT_TOKEN_TTL_SECONDS = 15 * 60;
 const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
 const DEFAULT_MAX_CIPHERTEXT_BYTES = 16 * 1024 * 1024;
+// 给请求中的 JSON 字段留出额外空间。
+const BODY_METADATA_ALLOWANCE_BYTES = 64 * 1024;
 const PASSWORD_MIN_LENGTH = 8;
 const PASSWORD_MAX_LENGTH = 256;
 const SCRYPT_COST = 32768;
@@ -391,7 +393,11 @@ export function createSyncServer({
       stored_at = excluded.stored_at
   `);
   const takeAuthAttempt = createRateLimiter(authRateLimit, authRateWindowMs);
-  const maxBodyBytes = maxCiphertextBytes + 64 * 1024;
+  const maxBodyBytes = maxCiphertextBytes + BODY_METADATA_ALLOWANCE_BYTES;
+  // 登录、注册和续期在允许大文件上传时仍按默认大小限制请求。
+  const maxAuthBodyBytes = Number.isFinite(maxBodyBytes)
+    ? maxBodyBytes
+    : DEFAULT_MAX_CIPHERTEXT_BYTES + BODY_METADATA_ALLOWANCE_BYTES;
 
   const hashRefreshToken = (token) => createHash("sha256").update(token).digest("hex");
   const tokenResponse = (user, sessionId, refreshToken, nowSeconds) => ({
@@ -430,7 +436,7 @@ export function createSyncServer({
       throw new HttpError(429, "登录尝试过于频繁，请稍后再试", { "retry-after": String(retryAfter) });
     }
 
-    const body = await readJson(request, maxBodyBytes);
+    const body = await readJson(request, maxAuthBodyBytes);
     const nowSeconds = Math.floor(now() / 1000);
     if (path === "/auth/refresh") {
       // Only this endpoint accepts expired access tokens. Both tokens must belong

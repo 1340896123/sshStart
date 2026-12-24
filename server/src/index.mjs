@@ -6,6 +6,8 @@ const port = Number.parseInt(process.env.SSHSTAR_SYNC_PORT ?? "8787", 10);
 const databasePath = resolve(process.env.SSHSTAR_SYNC_DATABASE_PATH?.trim() || "./data/sshstar-sync.sqlite");
 const tokenSecret = process.env.SSHSTAR_SYNC_TOKEN_SECRET;
 const trustProxy = ["1", "true"].includes(process.env.SSHSTAR_SYNC_TRUST_PROXY?.trim().toLocaleLowerCase("en-US") ?? "");
+// fwd 保留登录后上传不限大小的设置。
+const maxCiphertextBytes = process.env.SSHSTAR_SYNC_UNLIMITED_UPLOADS === "1" ? Infinity : undefined;
 
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   console.error("SSHSTAR_SYNC_PORT 必须是 1-65535 之间的整数");
@@ -14,7 +16,7 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 
 let app;
 try {
-  app = createSyncServer({ databasePath, tokenSecret, trustProxy });
+  app = createSyncServer({ databasePath, tokenSecret, trustProxy, maxCiphertextBytes });
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
   process.exit(1);

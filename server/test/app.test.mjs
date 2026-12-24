@@ -166,6 +166,30 @@ test("encrypted key backups are opaque and isolated by account", async (context)
   assert.equal(otherAccount.response.status, 404);
 });
 
+test("unlimited sync uploads keep the request limit on authentication", async (context) => {
+  const fixture = await startFixture({ maxCiphertextBytes: Infinity });
+  context.after(() => fixture.close());
+  const registered = await register(fixture.baseUrl, "large-upload@example.com");
+  const ciphertext = "x".repeat(17 * 1024 * 1024);
+  const options = {
+    method: "PUT",
+    body: JSON.stringify({ ciphertext, updatedAt: 1786032000 }),
+  };
+  const unauthenticated = await requestJson(fixture.baseUrl, "/sync/data", options);
+  assert.equal(unauthenticated.response.status, 401);
+  const uploaded = await requestJson(fixture.baseUrl, "/sync/data", {
+    ...options,
+    headers: { authorization: `Bearer ${registered.body.token}` },
+  });
+  assert.equal(uploaded.response.status, 204);
+
+  const oversizedLogin = await requestJson(fixture.baseUrl, "/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email: "large-upload@example.com", password: ciphertext }),
+  });
+  assert.equal(oversizedLogin.response.status, 413);
+});
+
 test("conditional writes reject stale application and key snapshots", async (context) => {
   const fixture = await startFixture();
   context.after(() => fixture.close());

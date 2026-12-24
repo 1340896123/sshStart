@@ -127,4 +127,6 @@ npm run sync-server
 
 Configure the desktop app with `http://127.0.0.1:8787` for local development. For a public deployment, serve it behind HTTPS. See `server/README.md` for environment variables, Docker usage, and tests.
 
-To build and publish the sync server image to Docker Hub, then deploy it with Docker Compose, see [`docs/docker-sync-deployment.md`](docs/docker-sync-deployment.md).
+运行 `npm run publish:fwd` 可一并部署云同步服务和产品官网。脚本先运行服务端测试、备份代码和 SQLite 数据库、更新 `portico-sync.service` 并检查 [云同步服务状态](https://sshdw.123756.xyz/healthz)，然后构建和发布官网，沿用线上已有的 Windows 安装包。发布机需要 PowerShell 7、OpenSSH、tar 和可免交互登录 fwd 的管理员账号。要更新官网提供的 Windows 安装包，运行 `npm run publish:win`。
+
+使用 Docker Compose 自托管云同步服务可参阅[部署说明](docs/docker-sync-deployment.md)。

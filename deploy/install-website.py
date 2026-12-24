@@ -1,5 +1,6 @@
 """Install an already built site atomically; preserve other Caddy applications."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -7,7 +8,6 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
-import sys
 import tarfile
 import zipfile
 
@@ -46,7 +46,18 @@ def verify_downloads(release_root):
     return metadata
 
 
-def deploy(archive_name, snippet_name, release_id):
+def reuse_downloads(current, release_root):
+    if not current.is_symlink():
+        raise RuntimeError("官网还没有在线版本，无法复用安装包。")
+    expected = json.loads((release_root / "release.json").read_text(encoding="utf-8"))
+    live = json.loads((current / "release.json").read_text(encoding="utf-8"))
+    if expected != live:
+        raise RuntimeError("构建官网期间，线上安装包已更新，请重新运行 npm run publish:fwd。")
+    # 两个发布目录在同一文件系统，硬链接可避免为每次官网发布多存一份安装包。
+    shutil.copytree(current / "downloads", release_root / "downloads", copy_function=os.link)
+
+
+def deploy(archive_name, snippet_name, release_id, reuse_live_downloads=False):
     if not re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{8}", release_id):
         raise ValueError("Invalid website release ID")
     site_root = Path("/var/www/sshstar")
@@ -75,6 +86,8 @@ def deploy(archive_name, snippet_name, release_id):
                 raise ValueError("Unsafe archive entry")
         release_root.mkdir(parents=True)
         archive.extractall(release_root)
+    if reuse_live_downloads:
+        reuse_downloads(current, release_root)
     for path in [release_root, *release_root.rglob("*")]:
         path.chmod(0o755 if path.is_dir() else 0o644)
     for name in ["index.html", "404.html", "images/workspace.webp", "images/files.webp", "images/models.webp"]:
@@ -125,8 +138,12 @@ def deploy(archive_name, snippet_name, release_id):
 if __name__ == "__main__":
     import fcntl
 
-    if len(sys.argv) != 4:
-        raise SystemExit("Usage: install-website.py ARCHIVE CADDY_SNIPPET RELEASE_ID")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("archive")
+    parser.add_argument("snippet")
+    parser.add_argument("release_id")
+    parser.add_argument("--reuse-live-downloads", action="store_true")
+    options = parser.parse_args()
     with open("/run/lock/sshstar-website.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        deploy(*sys.argv[1:])
+        deploy(options.archive, options.snippet, options.release_id, options.reuse_live_downloads)

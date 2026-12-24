@@ -21,8 +21,11 @@ export default defineConfig({
     {
       name: "release-metadata",
       configResolved({ mode }) {
-        const path = mode === "windows" ? "../dist/release.json" : "./src/release.json";
-        release = JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
+        const path = mode === "fwd"
+          ? process.env.SSHSTAR_WEBSITE_RELEASE_FILE
+          : new URL(mode === "windows" ? "../dist/release.json" : "./src/release.json", import.meta.url);
+        if (!path) throw new Error("缺少线上安装包信息，请在仓库根目录运行 npm run publish:fwd。");
+        release = JSON.parse(readFileSync(path, "utf8"));
         if (mode === "windows" && !release.zip)
           throw new Error("Run npm run publish:win to prepare the installers.");
       },

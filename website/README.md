@@ -45,6 +45,8 @@ npm run preview:website
 
 ## fwd 部署
 
+在仓库根目录运行 `npm run publish:fwd`，可先更新云同步服务，再发布官网。官网会复用线上已有的 Windows 下载文件。首次上线或更新下载文件时，使用前文的 `npm run publish:win`。
+
 先在 Cloudflare 添加 DNS 记录：`sshstar`，类型 `A`，地址 `120.24.235.17`，选择“仅 DNS”。Caddy 会自动申请证书并重定向 HTTP 到 HTTPS。
 
 ```powershell
