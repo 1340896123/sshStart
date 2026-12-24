@@ -26,7 +26,6 @@ import {
 import { connectionLabel } from "../lib";
 import {
   GROUP_SEPARATOR,
-  canMoveGroup,
   collectOrderedGroupPaths,
   groupBreadcrumb,
   groupLeaf,
@@ -37,13 +36,13 @@ import {
   removeGroupLevel,
   replaceGroupPrefix,
 } from "../serverGroups";
-import type { GroupMoveTarget, ServerDropPosition } from "../serverGroups";
 import type { ServerProfile, SessionState } from "../types";
 import { GroupDeleteDialog } from "./GroupDeleteDialog";
+import { useServerTreeDrag, type TreeMoveHandlers } from "./useServerTreeDrag";
 
 const UNGROUPED_KEY = "__ungrouped__";
 
-interface Props {
+interface Props extends TreeMoveHandlers {
   servers: ServerProfile[];
   savedGroups: string[];
   initialCollapsedGroups: string[];
@@ -60,13 +59,6 @@ interface Props {
   onCopyServerInfo: (server: ServerProfile) => Promise<void>;
   onEditServer: (server: ServerProfile) => void;
   onDeleteServer: (server: ServerProfile) => void;
-  onMoveServer: (
-    serverId: string,
-    group: string,
-    targetServerId?: string,
-    position?: ServerDropPosition,
-  ) => void;
-  onMoveGroup: (sourceGroup: string, target: GroupMoveTarget) => void;
   onCreateGroup: (group: string) => void;
   onRenameGroup: (currentGroup: string, nextGroup: string) => void;
   onDeleteGroup: (group: string, deleteServers: boolean) => void;
@@ -94,15 +86,6 @@ type ContextMenu = ContextMenuTarget & { x: number; y: number };
 type GroupEditor =
   | { mode: "create"; parent: string; value: string }
   | { mode: "rename"; group: string; value: string };
-
-type DraggedTreeItem =
-  | { kind: "server"; serverId: string }
-  | { kind: "group"; group: string };
-
-type TreeDropTarget =
-  | { kind: "server"; serverId: string; position: ServerDropPosition }
-  | { kind: "group"; group: string; position: "before" | "inside" | "after" }
-  | { kind: "root" };
 
 const groupKey = (group: string) => group || UNGROUPED_KEY;
 const groupLabel = (group: string) => group ? groupLeaf(group) : "未分组";
@@ -211,13 +194,14 @@ export function ServerTree({
   const [groupError, setGroupError] = useState("");
   const [pendingGroupDelete, setPendingGroupDelete] = useState<{ group: string; serverCount: number }>();
   const [focusedKey, setFocusedKey] = useState<string>();
-  const [draggedItem, setDraggedItem] = useState<DraggedTreeItem>();
-  const [dropTarget, setDropTarget] = useState<TreeDropTarget>();
 
   const allGroupTree = useMemo(() => buildGroupTree(savedGroups, servers), [savedGroups, servers]);
   const allGroups = useMemo(() => flattenGroups(allGroupTree), [allGroupTree]);
   const allGroupPaths = useMemo(() => allGroups.map((node) => node.path).filter(Boolean), [allGroups]);
   const query = search.trim().toLocaleLowerCase();
+  const { draggedItem, dropTarget, treeHandlers } = useServerTreeDrag(Boolean(query), allGroupPaths, {
+    onMoveServer, onMoveGroup,
+  });
   const groupTree = useMemo(() => filterGroupTree(allGroupTree, query), [allGroupTree, query]);
   const visibleGroups = useMemo(() => flattenGroups(groupTree), [groupTree]);
 
@@ -316,51 +300,6 @@ export function ServerTree({
     event.stopPropagation();
     const rect = event.currentTarget.getBoundingClientRect();
     openContextMenu(menu, rect.right - 6, rect.bottom - 2);
-  };
-
-  const finishDrag = () => {
-    setDraggedItem(undefined);
-    setDropTarget(undefined);
-  };
-
-  const beginDrag = (event: React.DragEvent<HTMLElement>, item: DraggedTreeItem) => {
-    event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", item.kind === "server" ? item.serverId : item.group);
-    setContextMenu(undefined);
-    setDraggedItem(item);
-    setDropTarget(undefined);
-  };
-
-  const groupDropPosition = (event: React.DragEvent<HTMLElement>) => {
-    const bounds = event.currentTarget.getBoundingClientRect();
-    const ratio = (event.clientY - bounds.top) / bounds.height;
-    if (ratio < 0.28) return "before" as const;
-    if (ratio > 0.72) return "after" as const;
-    return "inside" as const;
-  };
-
-  const serverDropPosition = (event: React.DragEvent<HTMLElement>): ServerDropPosition => {
-    const bounds = event.currentTarget.getBoundingClientRect();
-    return event.clientY < bounds.top + bounds.height / 2 ? "before" : "after";
-  };
-
-  const groupMoveTarget = (
-    targetGroup: string,
-    position: "before" | "inside" | "after",
-  ): GroupMoveTarget => position === "inside"
-    ? { parent: targetGroup, position: "end" }
-    : { parent: groupParent(targetGroup), anchor: targetGroup, position };
-
-  const canDropGroup = (sourceGroup: string, target: GroupMoveTarget) =>
-    canMoveGroup(allGroupPaths, sourceGroup, target);
-
-  const expandAfterDrop = (group: string) => {
-    const key = groupKey(group);
-    if (!collapsedGroups.has(key)) return;
-    const next = new Set(collapsedGroups);
-    next.delete(key);
-    setCollapsedGroups(next);
-    onCollapsedGroupsChange([...next]);
   };
 
   const startCreateGroup = (parent = "") => {
@@ -511,7 +450,8 @@ export function ServerTree({
         tabIndex={focusedKey === key ? 0 : -1}
         title={connectionLabel(server)}
         style={treeDepthStyle(level)}
-        draggable={!query}
+        data-tree-group={parentGroup}
+        data-server-id={server.id}
         onFocus={() => setFocusedKey(key)}
         onClick={() => onSelect(server)}
         onDoubleClick={() => onOpen(server)}
@@ -542,34 +482,6 @@ export function ServerTree({
           onSelect(server);
           openContextMenu({ kind: "server", server }, event.clientX, event.clientY);
         }}
-        onDragStart={(event) => {
-          if (query) {
-            event.preventDefault();
-            return;
-          }
-          beginDrag(event, { kind: "server", serverId: server.id });
-        }}
-        onDragOver={(event) => {
-          if (draggedItem?.kind !== "server" || draggedItem.serverId === server.id) {
-            setDropTarget(undefined);
-            return;
-          }
-          event.preventDefault();
-          event.stopPropagation();
-          event.dataTransfer.dropEffect = "move";
-          setDropTarget({ kind: "server", serverId: server.id, position: serverDropPosition(event) });
-        }}
-        onDragLeave={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropTarget(undefined);
-        }}
-        onDrop={(event) => {
-          if (draggedItem?.kind !== "server" || draggedItem.serverId === server.id) return;
-          event.preventDefault();
-          event.stopPropagation();
-          onMoveServer(draggedItem.serverId, parentGroup, server.id, serverDropPosition(event));
-          finishDrag();
-        }}
-        onDragEnd={finishDrag}
       >
         <span className="tree-branch-line" />
         <span className={`tree-server-icon ${isConnected ? "connected" : ""}`}><Server size={14} /></span>
@@ -617,7 +529,7 @@ export function ServerTree({
             tabIndex={focusedKey === key ? 0 : -1}
             style={treeDepthStyle(level)}
             title={node.path ? groupBreadcrumb(node.path) : "未分组"}
-            draggable={!query && Boolean(node.path)}
+            data-tree-group={node.path}
             onFocus={() => setFocusedKey(key)}
             onClick={() => toggleGroup(node.path)}
             onKeyDown={(event) => {
@@ -646,72 +558,6 @@ export function ServerTree({
               event.preventDefault();
               openContextMenu({ kind: "group", group: node.path }, event.clientX, event.clientY);
             }}
-            onDragStart={(event) => {
-              if (query || !node.path) {
-                event.preventDefault();
-                return;
-              }
-              beginDrag(event, { kind: "group", group: node.path });
-            }}
-            onDragOver={(event) => {
-              if (!draggedItem) return;
-              if (draggedItem.kind === "server") {
-                event.preventDefault();
-                event.stopPropagation();
-                event.dataTransfer.dropEffect = "move";
-                setDropTarget({ kind: "group", group: node.path, position: "inside" });
-                return;
-              }
-
-              if (!node.path) {
-                const target: GroupMoveTarget = { parent: "", position: "end" };
-                if (!canDropGroup(draggedItem.group, target)) {
-                  setDropTarget(undefined);
-                  return;
-                }
-                event.preventDefault();
-                event.stopPropagation();
-                event.dataTransfer.dropEffect = "move";
-                setDropTarget({ kind: "root" });
-                return;
-              }
-
-              const position = groupDropPosition(event);
-              const target = groupMoveTarget(node.path, position);
-              if (!canDropGroup(draggedItem.group, target)) {
-                setDropTarget(undefined);
-                return;
-              }
-              event.preventDefault();
-              event.stopPropagation();
-              event.dataTransfer.dropEffect = "move";
-              setDropTarget({ kind: "group", group: node.path, position });
-            }}
-            onDragLeave={(event) => {
-              if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropTarget(undefined);
-            }}
-            onDrop={(event) => {
-              if (!draggedItem) return;
-              event.preventDefault();
-              event.stopPropagation();
-              if (draggedItem.kind === "server") {
-                onMoveServer(draggedItem.serverId, node.path);
-                expandAfterDrop(node.path);
-                finishDrag();
-                return;
-              }
-
-              const position = node.path ? groupDropPosition(event) : undefined;
-              const target: GroupMoveTarget = node.path && position
-                ? groupMoveTarget(node.path, position)
-                : { parent: "", position: "end" };
-              if (canDropGroup(draggedItem.group, target)) {
-                onMoveGroup(draggedItem.group, target);
-                if (position === "inside") expandAfterDrop(node.path);
-              }
-              finishDrag();
-            }}
-            onDragEnd={finishDrag}
           >
             <span className="tree-chevron">
               {hasContents ? (expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />) : null}
@@ -801,36 +647,19 @@ export function ServerTree({
         ><ChevronsUp className={allGroupsCollapsed ? "flipped" : ""} size={14} /></button>
       </div>
 
-      <div className="server-tree" role="tree" aria-label="服务器连接">
+      <div
+        className="server-tree"
+        role="tree"
+        aria-label="服务器连接"
+        data-reorderable={!query}
+        {...treeHandlers}
+      >
         {groupEditor?.mode === "create" && !groupEditor.parent && renderGroupEditor(1)}
         {groupTree.map((node) => renderGroup(node, 1))}
 
         {draggedItem && !query && (
           <div
             className={`tree-root-drop-zone ${dropTarget?.kind === "root" ? "drop-target" : ""}`}
-            onDragOver={(event) => {
-              if (draggedItem.kind === "group") {
-                const target: GroupMoveTarget = { parent: "", position: "end" };
-                if (!canDropGroup(draggedItem.group, target)) return;
-              }
-              event.preventDefault();
-              event.stopPropagation();
-              event.dataTransfer.dropEffect = "move";
-              setDropTarget({ kind: "root" });
-            }}
-            onDragLeave={(event) => {
-              if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropTarget(undefined);
-            }}
-            onDrop={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              if (draggedItem.kind === "server") onMoveServer(draggedItem.serverId, "");
-              else {
-                const target: GroupMoveTarget = { parent: "", position: "end" };
-                if (canDropGroup(draggedItem.group, target)) onMoveGroup(draggedItem.group, target);
-              }
-              finishDrag();
-            }}
           >
             <Move size={13} />
             <span>{draggedItem.kind === "group" ? "移至顶层末尾" : "移至未分组末尾"}</span>
