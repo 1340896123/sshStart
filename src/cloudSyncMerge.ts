@@ -51,6 +51,8 @@ export const normalizeSyncMetadata = (
     aiConfigRevision: metadata?.aiConfigRevision,
     collapsedGroupsRevision: metadata?.collapsedGroupsRevision,
     pending: normalizePending(metadata?.pending),
+    checkpoint: metadata?.checkpoint,
+    deletedConversationIds: metadata?.deletedConversationIds,
   };
 };
 
@@ -171,7 +173,7 @@ const stableJson = (value: unknown): string => {
 
 const comparableSnapshot = (snapshot: AppStorageSnapshot) => ({
   ...snapshot,
-  syncMeta: snapshot.syncMeta ? { ...snapshot.syncMeta, deviceId: "" } : undefined,
+  syncMeta: snapshot.syncMeta ? { ...snapshot.syncMeta, deviceId: "", checkpoint: undefined, pending: undefined } : undefined,
 });
 
 const mergeById = <T extends { id: string }>(
@@ -248,8 +250,11 @@ export const mergeAppStorageSnapshots = (
       : localHasState && (!remoteHasState || comparison > 0);
     const selectedServer = useLocal ? localServers.get(serverId) : remoteServers.get(serverId);
     const selectedDeleted = useLocal ? localDeleted.has(serverId) : remoteDeleted.has(serverId);
+    const sameState = localHasState && remoteHasState
+      && localDeleted.has(serverId) === remoteDeleted.has(serverId)
+      && stableValuesEqual(localServers.get(serverId), remoteServers.get(serverId));
     if (localHasState && remoteHasState) {
-      const mergedRevision = localPendingEdit
+      const mergedRevision = localPendingEdit && !sameState
         ? bumpRevision(localRevision, remoteRevision)
         : newerRevision(localRevision, remoteRevision);
       if (mergedRevision) mergedServerRevisions[serverId] = mergedRevision;
@@ -258,16 +263,12 @@ export const mergeAppStorageSnapshots = (
     }
     if (selectedDeleted || !selectedServer) deletedServerIds.push(serverId);
     else selectedServers.set(serverId, selectedServer);
-    if (localPendingEdit && localHasState) {
-      const remoteSelected = remoteHasState
-        ? (remoteDeleted.has(serverId) ? undefined : remoteServers.get(serverId))
-        : undefined;
-      const localSelected = localDeleted.has(serverId) ? undefined : localServers.get(serverId);
-      if (localSelected !== remoteSelected || (localSelected && !stableValuesEqual(localSelected, remoteSelected))) {
-        remainingPendingServerIds.push(serverId);
-      }
-    }
+    if (localPendingEdit && localHasState && !sameState) remainingPendingServerIds.push(serverId);
   }
+  const sameOrder = stableValuesEqual(
+    localSnapshot.servers.map((server) => server.id),
+    remoteSnapshot.servers.map((server) => server.id),
+  );
   const localOrderWins = Boolean(localPending.serverOrder)
     || revisionCompare(localMeta.serverOrderRevision, remoteMeta.serverOrderRevision) > 0;
   const preferredOrder = localOrderWins ? localSnapshot.servers : remoteSnapshot.servers;
@@ -276,7 +277,7 @@ export const mergeAppStorageSnapshots = (
   const servers = [...new Set(orderedServerIds)]
     .map((serverId) => selectedServers.get(serverId))
     .filter((server): server is ServerProfile => Boolean(server));
-  const mergedServerOrderRevision = localOrderWins
+  const mergedServerOrderRevision = localOrderWins && !sameOrder
     ? bumpRevision(localMeta.serverOrderRevision, remoteMeta.serverOrderRevision)
     : newerRevision(localMeta.serverOrderRevision, remoteMeta.serverOrderRevision) ?? localMeta.serverOrderRevision;
   const selectCategory = <T,>(
@@ -311,11 +312,7 @@ export const mergeAppStorageSnapshots = (
   const collapsedGroups = selectCategory("collapsedGroups", localSnapshot.collapsedGroups, remoteSnapshot.collapsedGroups, localMeta.collapsedGroupsRevision, remoteMeta.collapsedGroupsRevision, mergeStringValues);
   const mergedPending = normalizePending({
     serverIds: remainingPendingServerIds,
-    serverOrder: Boolean(localPending.serverOrder)
-      && !stableValuesEqual(
-        localSnapshot.servers.map((server) => server.id),
-        remoteSnapshot.servers.map((server) => server.id),
-      ),
+    serverOrder: Boolean(localPending.serverOrder) && !sameOrder,
     groups: groups.pending,
     aiConfig: aiConfig.pending,
     collapsedGroups: collapsedGroups.pending,

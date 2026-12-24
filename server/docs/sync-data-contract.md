@@ -1,6 +1,6 @@
 # Encrypted application snapshot contract
 
-`/sync/data` transfers one encrypted application snapshot per account. The desktop owns the application data structure and encryption key; the service authenticates the account, checks the outer request, and stores the ciphertext unchanged. Changes to the provider/model tree require no service database migration or new API fields.
+`/sync/data` transfers one encrypted configuration snapshot per account. Protocol 2 stores AI conversations in separate encrypted records. The desktop owns the application data structure and encryption key; the service authenticates the account, checks the outer request, and stores the ciphertext unchanged. Changes to the provider/model tree require no service database migration or new API fields.
 
 ## HTTP envelope
 
@@ -20,13 +20,32 @@
 | `updatedAt` | Nonnegative safe integer requested by the client. The stored version is the greater of this value and the previous version plus one. |
 | `expectedUpdatedAt` | Optional write precondition. `null` requires no existing snapshot; an integer requires that exact existing version. Omission keeps legacy unconditional uploads compatible. |
 
-A successful upload returns `204`. `GET /sync/data` returns exactly `{ "ciphertext", "updatedAt" }`, or `404` if no application snapshot exists. A failed precondition returns `409` and `X-SSHStar-Current-Version` without replacing the stored ciphertext. After success, clients obtain the accepted version from `GET`; after a conflict, they download, merge, and retry with the new precondition.
+A successful upload returns `204` and the accepted version in `X-SSHStar-Current-Version`. `GET /sync/data` returns exactly `{ "ciphertext", "updatedAt" }`, or `404` if no application snapshot exists. A failed precondition returns `409` and `X-SSHStar-Current-Version` without replacing the stored ciphertext. After a conflict clients download, merge, and retry with the new precondition.
 
 The current desktop encodes `ciphertext` as a string containing an AES-256-GCM JSON envelope with `version`, `algorithm`, `nonce`, and `ciphertext`. Its `version: 1` describes the encryption envelope, not a provider schema version. The server does not parse this inner envelope or possess the cloud encryption key.
 
+## Incremental conversation sync
+
+All routes require the same account bearer token as `/sync/data`. A successful `GET /sync/version` returns `protocol: 2`, the account's opaque `generation`, `dataVersion` (null for an empty account), and `conversationVersion` (zero initially). The desktop checks at startup, on network recovery, on local changes and on manual sync. It has no periodic download timer.
+
+Send the generation as `X-SSHStar-Generation` on all conversation requests. The server returns 409 when the generation is stale.
+
+| Method and path | Contract |
+| --- | --- |
+| GET /sync/conversations/changes?after=N | Returns up to 256 entries in `changes`, ordered by increasing revision. Each entry contains the opaque conversation ID, revision and deletion flag. |
+| GET /sync/conversations/{id} | Returns `id`, `revision` and the encrypted conversation in `ciphertext`. A deletion retains only the ID and revision with null ciphertext. |
+| PUT /sync/conversations/{id} | Accepts `ciphertext` and required `expectedUpdatedAt`, null for creation or the last seen revision. Returns the accepted `revision`. |
+| DELETE /sync/conversations/{id} | Requires a JSON body with `expectedUpdatedAt`. Returns the deletion revision. Deleted IDs cannot be recreated. |
+
+The underlying SQLite sequence can have gaps. Advance the local read cursor only over consumed changes and contiguous acknowledged writes. Cache per-record revisions and the last synchronized edit time in local encrypted SQLite. Configuration revisions, AI history and the confirmed cursor are saved together. Local pending flags and the cursor are excluded from uploads. Each conversation uses the existing client-side encrypted envelope. Only IDs, versions, deletion status and encrypted sizes are visible outside it.
+
+Deploy the server first. Its schema is created on startup without dropping existing snapshots. A new desktop imports legacy conversations before clearing the embedded array by conditional write. Interrupted imports can resume. HTTP 404 or 405 on the version route selects single-snapshot compatibility mode. An old desktop cannot read separately stored conversations. Upgrade all desktops before editing the same conversation on several devices. A legacy client that uploads an embedded history will trigger another import on the next configuration download.
+
+Explicit deletion of a single conversation propagates across devices. Clearing the cloud copy from Settings keeps local data. For that operation the desktop sends `clearConversations: true` with its conditional configuration rewrite. This resets the records and generation in the same transaction. Deleting all application data also resets the generation. A later sync may upload the retained local copy.
+
 ## Application data inside encryption
 
-The following is an illustrative **decrypted** `aiConfig` fragment. It is encrypted together with servers, groups, conversations, collapsed groups, and `syncMeta` before upload; it must not be sent as a plaintext HTTP body.
+The following is an illustrative **decrypted** `aiConfig` fragment. It is encrypted together with servers, groups, collapsed groups, and shared `syncMeta` revisions before upload. It must not be sent as a plaintext HTTP body.
 
 ```json
 {
