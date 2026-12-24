@@ -1,5 +1,6 @@
 """Exercise the production frontend in a browser without SSH or AI requests."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -46,6 +47,106 @@ class SidebarTests(unittest.TestCase):
 
     def button(self, panel):
         return self.page.locator(f'.activity-button[aria-controls="{panel}"]')
+
+    def import_servers(self, entries):
+        servers = [{"name": name, "host": f"192.0.2.{index}", "group": group}
+                   for index, (name, group) in enumerate(entries, 1)]
+        self.page.locator('input[type="file"][accept*="json"]').set_input_files({
+            "name": "servers.json", "mimeType": "application/json", "buffer": json.dumps(servers).encode(),
+        })
+        expect(self.page.locator(".server-tree-row")).to_have_count(len(entries))
+
+    def drag_tree_item(self, source, target, ratio=0.5, *, release=True):
+        start, end = source.bounding_box(), target.bounding_box()
+        self.page.mouse.move(start["x"] + start["width"] / 2, start["y"] + start["height"] / 2)
+        self.page.mouse.down()
+        self.page.mouse.move(end["x"] + end["width"] / 2, end["y"] + end["height"] * ratio, steps=8)
+        if release:
+            self.page.mouse.up()
+
+    def test_server_tree_pointer_sort_and_move(self):
+        self.import_servers([("A", "G1"), ("B", "G1"), ("C", "G2")])
+        tree = self.page.get_by_role("tree")
+        tree.evaluate("el => el.addEventListener('dragstart', () => el.dataset.nativeDrag = 'yes')")
+        names = tree.locator(".server-copy strong")
+        a, b, c = [tree.locator(".server-tree-row").filter(has=self.page.get_by_text(name, exact=True)) for name in "ABC"]
+        self.drag_tree_item(a, b, 0.9, release=False)
+        self.assertIsNone(tree.get_attribute("data-native-drag"))
+        expect(tree.locator(".drop-after")).to_contain_text("B")
+        self.page.mouse.up()
+        expect(names).to_have_text(["B", "A", "C"])
+        expect(tree.locator('[aria-selected="true"]')).to_contain_text("C")
+        self.drag_tree_item(c, b, 0.1)
+        expect(names).to_have_text(["C", "B", "A"])
+        g2 = tree.get_by_text("G2", exact=True)
+        g2.click()
+        self.drag_tree_item(b, g2)
+        expect(names).to_have_text(["C", "A", "B"])
+        with self.page.expect_download() as export:
+            self.page.get_by_title("导出全部服务器").click()
+        saved = json.loads(export.value.path().read_text(encoding="utf-8"))
+        self.assertEqual([(s["name"], s["group"]) for s in saved["servers"]],
+                         [("C", "G1"), ("A", "G1"), ("B", "G2")])
+        expect(self.page.get_by_role("tab")).to_have_count(0)
+
+    def test_server_tree_group_order_nesting_and_cancel(self):
+        self.import_servers([("A", "G1"), ("B", "G2"), ("C", "G3")])
+        tree = self.page.get_by_role("tree")
+        groups = tree.locator(".tree-label")
+        g1, g2, g3 = [tree.locator(".server-tree-group-row").filter(has_text=name) for name in ("G1", "G2", "G3")]
+        self.drag_tree_item(g3, g1, 0.05)
+        expect(groups).to_have_text(["G3", "G1", "G2"])
+        self.drag_tree_item(g1, g2)
+        expect(tree.locator('.server-tree-group-row[aria-level="2"]')).to_contain_text("G1")
+        self.drag_tree_item(g2, g1)
+        expect(groups).to_have_text(["G3", "G2", "G1"])
+        self.drag_tree_item(g3, g2, release=False)
+        expect(tree.locator(".drop-inside")).to_contain_text("G2")
+        self.page.keyboard.press("Escape")
+        self.page.mouse.up()
+        expect(tree.locator(".dragging, .drop-inside, .tree-root-drop-zone")).to_have_count(0)
+        expect(groups).to_have_text(["G3", "G2", "G1"])
+        expect(tree.locator(".server-tree-row")).to_have_count(3)
+
+    def test_server_tree_click_search_and_drop_outside(self):
+        self.import_servers([("A", "G"), ("B", "G")])
+        tree = self.page.get_by_role("tree")
+        rows = tree.locator(".server-tree-row")
+        names = rows.locator("strong")
+        rows.first.click()
+        expect(rows.first).to_have_attribute("aria-selected", "true")
+        self.page.get_by_role("button", name="A 操作", exact=True).click()
+        expect(self.page.locator(".tree-context-menu")).to_be_visible()
+        self.page.keyboard.press("Escape")
+        search = self.page.get_by_label("搜索服务器或分组")
+        search.fill("G")
+        self.drag_tree_item(rows.first, rows.last, 0.9, release=False)
+        expect(tree.locator(".dragging")).to_have_count(0)
+        self.page.mouse.up()
+        search.clear()
+        self.drag_tree_item(rows.first, rows.last, 0.9, release=False)
+        expect(tree.locator(".dragging")).to_have_count(1)
+        self.page.get_by_role("heading", name="选择一台服务器开始").hover()
+        self.page.mouse.up()
+        expect(names).to_have_text(["A", "B"])
+        expect(tree.locator(".dragging, .drop-after")).to_have_count(0)
+        rows.last.dblclick()
+        expect(self.page.get_by_role("tab")).to_have_attribute("title", "B")
+
+    def test_server_tree_drag_handle_scroll_and_ungroup(self):
+        self.import_servers([(f"S{i}", "Group") for i in range(24)])
+        tree = self.page.get_by_role("tree")
+        handle = tree.locator(".server-tree-row .tree-drag-handle").first
+        box = tree.bounding_box()
+        handle.hover()
+        self.page.mouse.down()
+        self.page.mouse.move(box["x"] + 80, box["y"] + box["height"] - 18, steps=4)
+        zone = tree.locator(".tree-root-drop-zone")
+        expect(zone).to_be_in_viewport(ratio=0.95, timeout=10000)
+        expect(zone).to_have_class("tree-root-drop-zone drop-target")
+        self.page.mouse.up()
+        expect(tree.locator(".tree-label")).to_have_text(["Group", "未分组"])
+        expect(tree.locator(".server-copy strong").last).to_have_text("S0")
 
     def drag_ai_pane_to_width(self, width):
         separator = self.page.get_by_role("separator", name="调整 AI 助手宽度")
