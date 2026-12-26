@@ -9,6 +9,7 @@ mod private_keys;
 mod server_transfer;
 mod storage;
 mod system_icons;
+mod upload;
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -2461,40 +2462,36 @@ async fn upload_file_impl(
     tauri::async_runtime::spawn_blocking(move || {
         let suffix = transfer_suffix(transfer_id.as_deref());
         let temp_path = remote_transfer_temp_path(&remote_path, &suffix)?;
+        let mut source =
+            File::open(&local_path).map_err(|error| format!("打开本地文件失败: {error}"))?;
+        let total_bytes = source
+            .metadata()
+            .map_err(|error| format!("读取本地文件大小失败: {error}"))?
+            .len();
         let session = connect_ssh(&server)?;
         let sftp = session
             .sftp()
             .map_err(|error| format!("SFTP 初始化失败: {error}"))?;
+        let target = sftp
+            .create(Path::new(&temp_path))
+            .map_err(|error| format!("创建远程临时文件失败: {error}"))?;
         let result = (|| -> Result<(), String> {
-            let mut source =
-                File::open(&local_path).map_err(|error| format!("打开本地文件失败: {error}"))?;
-            let total_bytes = source
-                .metadata()
-                .map_err(|error| format!("读取本地文件大小失败: {error}"))?
-                .len();
-            let target = sftp
-                .create(Path::new(&temp_path))
-                .map_err(|error| format!("创建远程临时文件失败: {error}"))?;
-            let reporter = match (progress_app.clone(), transfer_id.clone()) {
-                (Some(app), Some(transfer_id)) => Some(TransferProgressReporter::new(
-                    app,
-                    transfer_id,
-                    Some(total_bytes),
-                )),
-                _ => None,
-            };
+            let reporter = progress_app.zip(transfer_id).map(|(app, id)| {
+                TransferProgressReporter::new(app, id, Some(total_bytes))
+            });
             let mut target = TransferProgressWriter::new(target, reporter);
-            copy_transfer_bytes(
-                &mut source,
-                &mut target,
-                control.as_deref(),
-                "读取本地文件失败",
-                "上传失败",
-            )?;
+            upload::copy_upload_bytes(&mut source, &mut target, total_bytes, control.as_deref())?;
+            target.inner.close().map_err(|error| format!("关闭远程临时文件失败: {error}"))?;
+            let current_size = source
+                .metadata()
+                .map_err(|error| format!("检查本地文件大小失败: {error}"))?
+                .len();
+            if current_size != total_bytes {
+                return Err("上传过程中本地文件大小已变化，请重新上传".into());
+            }
             if let Some(control) = control.as_deref() {
                 control.wait_until_running()?;
             }
-            drop(target);
             rename_overwrite(&session, &sftp, Path::new(&temp_path), Path::new(&remote_path))
         })();
         if result.is_err() {

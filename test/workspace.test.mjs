@@ -115,3 +115,35 @@ test("authenticated key paths reach open tabs, local persistence and pending clo
   await act(async () => panel.props.onRetry(panel.props.transfers[0]));
   assert.equal(h.calls.find(call => call.command === "start_upload_file").args.server.privateKeyPath, update.privateKeyPath);
 });
+
+test("file pane receives live upload events and cancellation is not counted as a completed drop", async t => {
+  const h = await setup(t);
+  await act(async () => h.load.resolve(h.snapshot));
+  await act(() => h.component("ServerTree").props.onOpen(h.snapshot.servers[0]));
+  const pane = () => h.component("SystemDock").props.filePane.props;
+  const pending = deferred();
+  let result, transferId;
+  await act(() => {
+    result = pane().onTransfer(
+      { direction: "upload", fileName: "large.zip", sourcePath: "large.zip", destinationPath: "/tmp/large.zip" },
+      id => { transferId = id; return pending.promise; },
+    );
+  });
+  assert.match(pane().uploadStatus, /正在连接 SFTP/);
+  const progress = transferredBytes => listeners.get("transfer-progress")({
+    payload: { transferId, totalBytes: 50 * 1024 ** 3, transferredBytes },
+  });
+  await act(() => progress(0));
+  await act(() => progress(5 * 1024 ** 3));
+  assert.match(pane().uploadStatus, /正在上传 10% · 5.00 GB \/ 50.0 GB/);
+  await act(() => h.root.root.findAllByType("button").find(button => button.props.title === "文件传输").props.onClick());
+  const panel = () => h.component("TransferPanel").props;
+  await act(async () => panel().onPause(panel().transfers[0]));
+  assert.match(pane().uploadStatus, /已暂停上传/);
+  await act(async () => panel().onResume(panel().transfers[0]));
+  assert.match(pane().uploadStatus, /正在上传 10%/);
+  await act(async () => panel().onCancel(panel().transfers[0]));
+  await act(async () => { pending.reject("传输已取消"); assert.equal(await result, "cancelled"); });
+  assert.equal(pane().uploadStatus, undefined);
+  assert.equal(panel().transfers[0].status, "cancelled");
+});
