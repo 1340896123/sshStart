@@ -214,6 +214,7 @@ mod tests {
             passphrase: None,
             jump_host: None,
         };
+        crate::upload::check_openssh_upload(&server, tempfile::tempdir_in(&root).unwrap().path());
         paste::check_openssh_paste(&server, tempfile::tempdir_in(&root).unwrap().path());
         let work = tempfile::tempdir_in(root).unwrap();
         let path = |name: &str| work.path().join(name).to_str().unwrap().to_owned();

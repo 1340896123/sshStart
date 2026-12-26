@@ -27,7 +27,7 @@ function Harness({ initialServers }: { initialServers: ServerProfile[] }) {
     {sessions.map((session, index) => <div key={session.id} data-e2e-server={index < initialServers.length ? servers[index].id : `${servers[index].id}-same-server`} hidden={index !== active} style={{ display: index === active ? "flex" : "none", flex: 1, minHeight: 0 }}>
       <FilePane session={session} server={servers[index]}
         onUpdate={(patch) => setSessions((current) => current.map((item) => item.id === session.id ? { ...item, ...patch } : item))}
-        onTransfer={async (_, operation) => { await operation(crypto.randomUUID()); }} />
+        onTransfer={async (_, operation) => { await operation(crypto.randomUUID()); return "completed"; }} />
     </div>)}
   </main>;
 }

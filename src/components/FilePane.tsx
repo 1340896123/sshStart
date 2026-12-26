@@ -35,7 +35,8 @@ interface Props {
   session: SessionState;
   server: ServerProfile;
   onUpdate: (patch: Partial<SessionState>) => void;
-  onTransfer: (request: TransferRequest, operation: (transferId: string) => Promise<void>) => Promise<void>;
+  uploadStatus?: string;
+  onTransfer: (request: TransferRequest, operation: (transferId: string) => Promise<void>) => Promise<"completed" | "cancelled">;
 }
 
 type SortKey = "name" | "size" | "modified" | "permissions";
@@ -95,7 +96,7 @@ const DEMO_FILES: RemoteFile[] = [
 const minimumColumnWidths: ColumnWidths = { name: 180, size: 82, modified: 138, permissions: 112 };
 const defaultColumnWidths: ColumnWidths = { name: 340, size: 100, modified: 168, permissions: 126 };
 const systemFileIconCache = new Map<string, string>();
-const DROP_UPLOAD_CONCURRENCY = 3;
+const UPLOAD_CONCURRENCY = 3;
 
 async function readFileLocation(server: ServerProfile, path: string, reveal: boolean): Promise<RemotePathLocation> {
   if (isTauri()) {
@@ -203,7 +204,7 @@ function SortGlyph({ active, direction }: { active: boolean; direction: SortDire
   return direction === "asc" ? <ChevronUp size={11} /> : <ChevronDown size={11} />;
 }
 
-export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
+export function FilePane({ session, server, onUpdate, uploadStatus, onTransfer }: Props) {
   const paneRef = useRef<HTMLDivElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);
   const pasteInFlight = useRef(false);
@@ -228,6 +229,8 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
   const [systemFileIcons, setSystemFileIcons] = useState<Record<string, string>>({});
   const [dropTarget, setDropTarget] = useState<FileDropTarget>();
   const [dropUploadStatus, setDropUploadStatus] = useState<string>();
+  const currentDrop = useRef(0);
+  const uploadMessage = uploadStatus ?? dropUploadStatus;
   const uploadDroppedPathsRef = useRef<(localPaths: string[], target: FileDropTarget) => Promise<void>>(async () => undefined);
   activeListIdRef.current = activeListId;
 
@@ -388,87 +391,83 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
     onUpdate({ selectedFile: file.path });
   };
 
+  const uploadFiles = useCallback(async (files: LocalUploadManifest["files"], directory: string) => {
+    let next = 0;
+    let cancelled = 0;
+    let failed = 0;
+    const worker = async () => {
+      while (next < files.length) {
+        const { localPath, relativePath } = files[next++];
+        const remotePath = joinRemotePath(directory, relativePath);
+        try {
+          const result = await onTransfer(
+            { direction: "upload", fileName: relativePath, sourcePath: localPath, destinationPath: remotePath },
+            (transferId) => invoke("start_upload_file", { server, localPath, remotePath, transferId }),
+          );
+          if (result === "cancelled") cancelled++;
+        } catch {
+          failed++;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, files.length) }, worker));
+    return { cancelled, failed };
+  }, [onTransfer, server]);
+
   const upload = async () => {
     if (!isTauri()) return;
     const listId = activeList.id;
     const currentPath = activeList.path;
+    const generation = loadGenerations.current.get(listId);
     const picked = await open({ multiple: true, directory: false });
     if (!picked) return;
-    const localPaths = Array.isArray(picked) ? picked : [picked];
-    const results = await Promise.allSettled(localPaths.map((localPath) => {
-      const name = localPath.split(/[\\/]/).pop() ?? "upload";
-      const remotePath = joinRemotePath(currentPath, name);
-      return onTransfer(
-        { direction: "upload", fileName: name, sourcePath: localPath, destinationPath: remotePath },
-        (transferId) => invoke("start_upload_file", { server, localPath, remotePath, transferId }),
-      );
+    const files = (Array.isArray(picked) ? picked : [picked]).map(localPath => ({
+      localPath, relativePath: localPath.split(/[\\/]/).pop() ?? "upload",
     }));
-    if (results.some((result) => result.status === "rejected")) {
-      patchFileList(listId, { error: "部分文件上传失败，请在传输列表中查看详情。" });
-    }
-    await load(currentPath, listId);
+    const { failed } = await uploadFiles(files, currentPath);
+    if (loadGenerations.current.get(listId) === generation) await load(currentPath, listId);
+    if (failed) patchFileList(listId, { error: `${failed} 个文件上传失败，请在传输列表中查看详情。` });
   };
 
   const uploadDroppedPaths = useCallback(async (localPaths: string[], target: FileDropTarget) => {
     const listId = activeListRef.current.id;
     const currentPath = activeListRef.current.path;
+    const generation = loadGenerations.current.get(listId);
+    const batch = ++currentDrop.current;
+    const showStatus = (message?: string) => {
+      if (batch === currentDrop.current) setDropUploadStatus(message);
+    };
     patchFileList(listId, { error: "" });
-    setDropUploadStatus(`正在读取拖入内容…`);
+    showStatus("正在检查本地文件和文件夹…");
     try {
       const manifest = await invoke<LocalUploadManifest>("collect_local_upload_manifest", { paths: localPaths });
       const remoteDirectories = manifest.directories.map((path) => joinRemotePath(target.path, path));
       if (remoteDirectories.length > 0) {
-        setDropUploadStatus(`正在创建 ${remoteDirectories.length} 个远程文件夹…`);
+        showStatus(`正在创建 ${remoteDirectories.length} 个远程文件夹…`);
         await invoke("create_directories", { server, paths: remoteDirectories });
       }
 
-      let nextFileIndex = 0;
-      let failedUploads = 0;
-      const uploadNext = async () => {
-        while (nextFileIndex < manifest.files.length) {
-          const file = manifest.files[nextFileIndex];
-          nextFileIndex += 1;
-          const remotePath = joinRemotePath(target.path, file.relativePath);
-          try {
-            await onTransfer(
-              {
-                direction: "upload",
-                fileName: file.relativePath,
-                sourcePath: file.localPath,
-                destinationPath: remotePath,
-              },
-              (transferId) => invoke("start_upload_file", {
-                server,
-                localPath: file.localPath,
-                remotePath,
-                transferId,
-              }),
-            );
-          } catch {
-            failedUploads += 1;
-          }
-        }
-      };
-      const workers = Array.from(
-        { length: Math.min(DROP_UPLOAD_CONCURRENCY, manifest.files.length) },
-        () => uploadNext(),
-      );
-      await Promise.all(workers);
-      await load(currentPath, listId);
+      showStatus();
+      const { failed, cancelled } = await uploadFiles(manifest.files, target.path);
+      if (loadGenerations.current.get(listId) === generation) await load(currentPath, listId);
 
-      if (failedUploads > 0) {
-        patchFileList(listId, { error: `${failedUploads} 个文件上传失败，请在传输列表中查看详情。` });
-        setDropUploadStatus(undefined);
+      if (failed > 0) {
+        patchFileList(listId, { error: `${failed} 个文件上传失败，请在传输列表中查看详情。` });
         return;
       }
-      const skippedCopy = manifest.skippedEntries > 0 ? `，已跳过 ${manifest.skippedEntries} 个链接或重复项` : "";
-      setDropUploadStatus(`已上传 ${manifest.files.length} 个文件到 ${target.path}${skippedCopy}`);
-      window.setTimeout(() => setDropUploadStatus(undefined), 2600);
+      const completed = manifest.files.length - cancelled;
+      const summary = [
+        (completed > 0 || !cancelled) && `已上传 ${completed} 个文件到 ${target.path}`,
+        cancelled > 0 && `已取消 ${cancelled} 个上传任务`,
+        manifest.skippedEntries > 0 && `已跳过 ${manifest.skippedEntries} 个链接或重复项`,
+      ].filter(Boolean).join("，");
+      showStatus(summary);
+      window.setTimeout(() => showStatus(), 2600);
     } catch (reason) {
-      setDropUploadStatus(undefined);
+      showStatus();
       patchFileList(listId, { error: String(reason) });
     }
-  }, [load, onTransfer, patchFileList, server]);
+  }, [load, patchFileList, server, uploadFiles]);
   uploadDroppedPathsRef.current = uploadDroppedPaths;
 
   useEffect(() => {
@@ -1029,10 +1028,10 @@ export function FilePane({ session, server, onUpdate, onTransfer }: Props) {
       <div className="file-footer">
         {operation ? (
           <span className="file-drop-status" title={operation} role="status"><span>{operation}</span></span>
-        ) : dropUploadStatus && !clipboard?.pending ? (
-          <span className="file-drop-status" title={dropUploadStatus} role="status" aria-live="polite">
+        ) : uploadMessage && !clipboard?.pending ? (
+          <span className="file-drop-status" title={uploadMessage} role="status" aria-live={uploadStatus ? "off" : "polite"}>
             <ArrowUpToLine size={10} />
-            <span>{dropUploadStatus}</span>
+            <span>{uploadMessage}</span>
           </span>
         ) : clipboard ? (
           <span className="file-clipboard" title={clipboard.file.path} role="status">

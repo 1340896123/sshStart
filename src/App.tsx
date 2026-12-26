@@ -28,6 +28,7 @@ import { SessionTabs } from "./components/SessionTabs";
 import { SnippetPane } from "./components/SnippetPane";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { TerminalPane } from "./components/TerminalPane";
+import { sessionUploadStatus } from "./transferProgress";
 import { TransferPanel } from "./components/TransferPanel";
 import { SystemDock } from "./components/SystemDock";
 import { WindowControls } from "./components/WindowControls";
@@ -650,7 +651,7 @@ export default function App() {
     server: ServerProfile,
     request: TransferRequest,
     operation: (transferId: string) => Promise<void>,
-  ) => {
+  ): Promise<"completed" | "cancelled"> => {
     const id = uid("transfer");
     const transferId = uid("transfer-run");
     const task: TransferTask = {
@@ -675,6 +676,7 @@ export default function App() {
       if (cancelledTransfers.current.has(id)) {
         cancelledTransfers.current.delete(id);
         setTransfers((current) => current.map((item) => item.id === id ? { ...item, status: "cancelled", finishedAt: item.finishedAt ?? Date.now() } : item));
+        return "cancelled";
       } else {
         setTransfers((current) => current.map((item) => item.id === id ? {
           ...item,
@@ -685,11 +687,12 @@ export default function App() {
           finishedAt: Date.now(),
         } : item));
       }
+      return "completed";
     } catch (reason) {
       if (cancelledTransfers.current.has(id)) {
         cancelledTransfers.current.delete(id);
         setTransfers((current) => current.map((item) => item.id === id ? { ...item, status: "cancelled", error: undefined, finishedAt: item.finishedAt ?? Date.now() } : item));
-        return;
+        return "cancelled";
       }
       const error = String(reason);
       setTransfers((current) => current.map((item) => item.id === id ? {
@@ -1377,6 +1380,7 @@ export default function App() {
                               session={session}
                               server={server}
                               onUpdate={(patch) => updateSession(session.id, patch)}
+                              uploadStatus={sessionUploadStatus(transfers, session.id)}
                               onTransfer={(request, operation) => startTransfer(session, server, request, operation)}
                             />
                           )}
