@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "build:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 build",
-    "publish:win": "npm run build:win && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 publish",
+    "build:win": "pwsh -NoProfile -File scripts/windows.ps1 build",
+    "publish:win": "npm run build:win && pwsh -NoProfile -File scripts/windows.ps1 publish",
     "publish:fwd": "pwsh -NoProfile -File deploy/publish-fwd.ps1",
     "test:sync": "node --experimental-test-module-mocks --test test/cloudSync*.test.mjs",
     "test:ai": "node --experimental-test-module-mocks --test test/ai*.test.mjs",
@@ -20,7 +20,7 @@
     "dev:website": "npm --prefix website run dev",
     "build:website": "npm --prefix website run build",
     "preview:website": "npm --prefix website run preview",
-    "deploy:website": "powershell -NoProfile -ExecutionPolicy Bypass -File deploy/deploy-website.ps1",
+    "deploy:website": "pwsh -NoProfile -File deploy/deploy-website.ps1",
     "sync-server": "npm --prefix server start",
     "sync-server:test": "npm --prefix server test",
     "tauri": "tauri"

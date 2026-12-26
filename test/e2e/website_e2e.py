@@ -114,8 +114,14 @@ class WebsiteTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(body).hexdigest(), asset['sha256'])
         with urlopen(BASE_URL + '/downloads/SHA256SUMS.txt', timeout=30) as response:
             checksums = response.read().decode()
+        if 'zip' in release:
+            # fwd 上的 sha256sum 会把 CRLF 中的回车算进文件名。
+            self.assertNotIn('\r', checksums)
+        entries = [line.split() for line in checksums.splitlines()]
         for kind in kinds:
-            self.assertIn(release[kind]['sha256'], checksums)
+            asset = release[kind]
+            digest, name = asset['sha256'], asset['name']
+            self.assertTrue([digest, name] in entries or [digest, '*' + name] in entries, name)
 
     def test_without_javascript(self):
         context = self.browser.new_context(java_script_enabled=False)

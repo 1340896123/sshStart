@@ -21,13 +21,16 @@ export default defineConfig({
     {
       name: "release-metadata",
       configResolved({ mode }) {
-        const path = mode === "fwd"
+        const path = mode === "fwd" || mode === "windows"
           ? process.env.SSHSTAR_WEBSITE_RELEASE_FILE
-          : new URL(mode === "windows" ? "../dist/release.json" : "./src/release.json", import.meta.url);
-        if (!path) throw new Error("缺少线上安装包信息，请在仓库根目录运行 npm run publish:fwd。");
+          : new URL("./src/release.json", import.meta.url);
+        if (!path) {
+          const command = mode === "windows" ? "publish:win" : "publish:fwd";
+          throw new Error(`缺少安装包信息，请在仓库根目录运行 npm run ${command}。`);
+        }
         release = JSON.parse(readFileSync(path, "utf8"));
         if (mode === "windows" && !release.zip)
-          throw new Error("Run npm run publish:win to prepare the installers.");
+          throw new Error(`${path} 缺少 ZIP 信息，请运行 npm run publish:win 重新打包。`);
       },
       generateBundle() {
         this.emitFile({
@@ -59,5 +62,6 @@ export default defineConfig({
       },
     },
   ],
-  build: { target: "es2022", outDir: "dist", emptyOutDir: true },
+  // 官网和安装包共用这个预览目录，Vite 重建时只清空 site。
+  build: { target: "es2022", outDir: "../output/website-deploy/site", emptyOutDir: true },
 });

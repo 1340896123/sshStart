@@ -17,15 +17,15 @@ npm run dev:website
 
 ## 从 Windows 直接发布
 
-在项目根目录运行 `npm run publish:win`。它会先执行 `npm run build:win`。如果只想在本机核对打包结果，可以使用 `npm run publish:win -- -PackageOnly`。无需提前构建，也无需先发布 GitHub Release。
+安装 PowerShell 7（`pwsh`）后，在项目根目录运行 `npm run publish:win`。它会先执行 `npm run build:win`。如果只想在本机核对打包结果，可以使用 `npm run publish:win -- -PackageOnly`。无需提前构建，也无需先发布 GitHub Release。
 
-根目录 `dist/` 中的文件包括以下内容。
+每个版本的安装包和校验文件保存在 `output/release-v<版本号>/`，例如 `output/release-v0.1.11/`。
 
 - `sshStar_<版本>_x64-setup.exe` 和 `sshStar_<版本>_x64_en-US.msi` 来自同一个 Windows x64 程序。
 - `sshStar_<版本>_windows_x64.zip` 只包含上述两个安装包。
 - `release.json` 和 `SHA256SUMS.txt` 记录本次文件的名称、大小及 SHA-256 校验值。
 
-发布时，官网从 `dist/release.json` 读取版本和文件信息，使用本次构建的三个下载文件。原有的 `website/src/release.json` 和 GitHub 下载缓存保持不变。生成的站点位于 `website/dist/`，完整部署包位于 `output/website-deploy/`。可运行 `npm run preview:website` 本地检查。
+发布时，官网读取该版本目录中的 `release.json`，只提供本次构建的三个下载文件和校验文件。原有的 `website/src/release.json` 和 GitHub 下载缓存保持不变。生成的站点位于 `output/website-deploy/site/`，完整部署包位于 `output/website-deploy/`。可运行 `npm run preview:website` 本地检查。
 
 正常发布会通过 SSH 和 SCP 部署至下文的 `fwd` 主机。发布机须具备 OpenSSH、tar 和可用的非交互式 SSH 登录配置，远端账号须有权限更新官网目录及 Caddy 配置。可通过 `npm run publish:win -- -SshHost <SSH别名>` 指定同一台官网服务器的其他 SSH 别名。远端校验安装包及 ZIP 内容后切换网站，脚本随后从官网重新下载 ZIP 并核对 SHA-256。若最后一步失败，请先检查线上版本和网络，此时站点可能已经切换。
 
@@ -37,7 +37,7 @@ npm run build:website
 npm run preview:website
 ```
 
-同步脚本读取仓库最新稳定 GitHub Release，下载 EXE、MSI 和校验文件，同时校验 GitHub asset digest、SHA256SUMS.txt、文件大小与实际 SHA-256。已验证的缓存会复用。安装包放在被 Git 忽略的 `website/public/downloads/`，随构建复制到 `website/dist/downloads/`。
+同步脚本读取仓库最新稳定 GitHub Release，下载 EXE、MSI 和校验文件，同时校验 GitHub asset digest、SHA256SUMS.txt、文件大小与实际 SHA-256。已验证的缓存会复用。安装包放在被 Git 忽略的 `website/public/downloads/`，随构建复制到 `output/website-deploy/site/downloads/`。
 
 构建使用 `src/release.json` 注入版本、发布日期、文件大小、下载路径和校验值，生成 `/release.json` 供部署校验。页面无需在访客端请求 GitHub API。
 
@@ -56,7 +56,7 @@ npm run deploy:website
 默认使用本机 SSH 别名 `fwd`。脚本会安装官网依赖、同步并校验安装包、构建、打包上传，然后执行远端部署。若安装包已同步，可直接运行：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File deploy/deploy-website.ps1 -SkipReleaseSync
+pwsh -NoProfile -File deploy/deploy-website.ps1 -SkipReleaseSync
 ```
 
 服务器目录：
